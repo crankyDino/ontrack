@@ -1,11 +1,11 @@
-"""Behavior tests for the tracker CLI. Each test runs the real script against a throwaway database.
+"""Behavior tests for the OnTrack CLI. Each test runs the real script against a throwaway database.
 
 Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import os, sqlite3, subprocess, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 
-SCRIPT = os.path.join(os.path.dirname(__file__), "..", "src", "tracker.py")
+SCRIPT = os.path.join(os.path.dirname(__file__), "..", "src", "ontrack.py")
 CAT = timezone(timedelta(hours=2))
 
 
@@ -13,7 +13,7 @@ def cat(delta_minutes=0, days=0):
     return datetime.now(CAT).replace(tzinfo=None) + timedelta(minutes=delta_minutes, days=days)
 
 
-class TrackerCase(unittest.TestCase):
+class OnTrackCase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
@@ -47,7 +47,7 @@ class TrackerCase(unittest.TestCase):
         return out.split()[1]
 
 
-class ReminderTests(TrackerCase):
+class ReminderTests(OnTrackCase):
     def test_reminder_fires_once_then_is_silent(self):
         self.run_cli("add", "misc", cat().strftime("%Y-%m-%d"), "Rent", "--message", "Pay rent", "--remind-at", self.past())
         self.assertIn("REMINDER", self.run_cli("tick"))
@@ -74,7 +74,7 @@ class ReminderTests(TrackerCase):
         self.assertIn("(sent late)", self.run_cli("tick"))
 
 
-class FollowupTests(TrackerCase):
+class FollowupTests(OnTrackCase):
     def test_followup_is_asked_once(self):
         two_days_ago = cat(days=-2).strftime("%Y-%m-%d")
         self.run_cli("add", "fights", two_days_ago, "Fight", "--followup", "--ask", "Did you watch it?", "--no-remind")
@@ -95,7 +95,7 @@ class FollowupTests(TrackerCase):
         self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
 
 
-class InstructionTests(TrackerCase):
+class InstructionTests(OnTrackCase):
     def test_success_marks_done_and_logs(self):
         iid = self.add_instruction()
         self.assertIn("INSTRUCTION", self.run_cli("tick"))
@@ -148,7 +148,7 @@ class InstructionTests(TrackerCase):
         self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
 
 
-class MigrationTests(TrackerCase):
+class MigrationTests(OnTrackCase):
     def test_v2_database_migrates_and_keeps_rows(self):
         os.makedirs(os.path.dirname(self.db_path))
         c = sqlite3.connect(self.db_path)
@@ -169,7 +169,7 @@ class MigrationTests(TrackerCase):
         self.assertEqual(self.sql("SELECT retry_max FROM items")[0][0], 2)
 
 
-class SafetyTests(TrackerCase):
+class SafetyTests(OnTrackCase):
     def test_unknown_id_fails_loudly(self):
         r = subprocess.run([sys.executable, "-I", SCRIPT, "set", "nope", "done"], capture_output=True, text=True,
                            env={**os.environ, "HERMES_HOME": self.home.name})

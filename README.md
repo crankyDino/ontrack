@@ -1,6 +1,6 @@
-# tracker
+# ontrack
 
-A small personal tracker that BMO (the Hermes agent) uses for reminders, instructions and watch lists. It stores everything in one SQLite file and keeps a log of what happened to each item.
+OnTrack is a small personal tracker that BMO (the Hermes agent) uses for reminders, instructions and watch lists. It stores everything in one SQLite file and keeps a log of what happened to each item.
 
 **Status:** active, in daily use.
 
@@ -24,17 +24,17 @@ The CLI is a single Python file with no dependencies beyond the standard library
 
 ```bash
 export HERMES_HOME=/opt/data        # the database lives at $HERMES_HOME/home/data/bmo.db
-python3 -I src/tracker.py add fights 2027-02-13 "Merab vs Johnson" --followup --ask "Did you watch it?"
-python3 -I src/tracker.py list
-python3 -I src/tracker.py tick --dry-run
+python3 -I src/ontrack.py add fights 2027-02-13 "Merab vs Johnson" --followup --ask "Did you watch it?"
+python3 -I src/ontrack.py list
+python3 -I src/ontrack.py tick --dry-run
 ```
 
-Run `python3 -I src/tracker.py --help` for the full command list. The module docstring in `src/tracker.py` is the command reference.
+Run `python3 -I src/ontrack.py --help` for the full command list. The module docstring in `src/ontrack.py` is the command reference.
 
 ## Layout
 
 ```
-src/tracker.py      the CLI and all logic
+src/ontrack.py      the CLI and all logic
 scripts/tick.sh     cron entry point
 tests/              behavior tests (stdlib unittest, throwaway databases)
 docs/architecture/  how it works

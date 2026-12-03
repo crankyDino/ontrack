@@ -4,18 +4,18 @@ All commands assume `export HERMES_HOME=/opt/data` and are run from the repo roo
 
 ## Where things live
 
-- Code: `/opt/data/home/source/tracker`. The live scripts `/opt/data/scripts/tracker.py` and `/opt/data/scripts/tracker-tick.sh` are symlinks into this repo, so the checked-out branch is what runs.
+- Code: `/opt/data/home/source/ontrack`. The live scripts `/opt/data/scripts/ontrack.py` and `/opt/data/scripts/ontrack-tick.sh` are symlinks into this repo, so the checked-out branch is what runs.
 - Database: `/opt/data/home/data/bmo.db`.
 - Backups of older schema versions: `/opt/data/home/data/old/`.
-- Cron job: `Tracker tick (every 15 min)`. Check it with the Hermes cron list.
+- Cron job: `OnTrack tick (every 15 min)`. Check it with the Hermes cron list.
 
 ## Everyday commands
 
 ```bash
-python3 -I src/tracker.py list --status upcoming
-python3 -I src/tracker.py list --collection fights --status open
-python3 -I src/tracker.py log --failed
-python3 -I src/tracker.py tick --dry-run     # preview what is due, changes nothing
+python3 -I src/ontrack.py list --status upcoming
+python3 -I src/ontrack.py list --collection fights --status open
+python3 -I src/ontrack.py log --failed
+python3 -I src/ontrack.py tick --dry-run     # preview what is due, changes nothing
 ```
 
 ## Back up the database

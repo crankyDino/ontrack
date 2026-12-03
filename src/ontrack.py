@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ashley's tracker: reminders, instructions and watch/do lists in SQLite, with an event log.
+"""OnTrack, Ashley's tracker: reminders, instructions and watch/do lists in SQLite, with an event log.
 DB: /opt/data/home/data/bmo.db (tables: items, item_events). All times are Africa/Johannesburg (CAT, UTC+2).
 
 Types:   reminder    static text, sent to Ashley as-is

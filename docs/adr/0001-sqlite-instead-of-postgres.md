@@ -4,7 +4,7 @@
 
 ## Context
 
-The tracker holds a few hundred rows at most and has one writer at a time. It runs inside an LXC with limited disk and RAM. The user wants to query the data outside the chat.
+OnTrack holds a few hundred rows at most and has one writer at a time. It runs inside an LXC with limited disk and RAM. The user wants to query the data outside the chat.
 
 ## Decision
 
