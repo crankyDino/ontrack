@@ -1,0 +1,37 @@
+# Operations guide
+
+All commands assume `export HERMES_HOME=/opt/data` and are run from the repo root.
+
+## Where things live
+
+- Code: `/opt/data/home/source/tracker`. The live scripts `/opt/data/scripts/tracker.py` and `/opt/data/scripts/tracker-tick.sh` are symlinks into this repo, so the checked-out branch is what runs.
+- Database: `/opt/data/home/data/bmo.db`.
+- Backups of older schema versions: `/opt/data/home/data/old/`.
+- Cron job: `Tracker tick (every 15 min)`. Check it with the Hermes cron list.
+
+## Everyday commands
+
+```bash
+python3 -I src/tracker.py list --status upcoming
+python3 -I src/tracker.py list --collection fights --status open
+python3 -I src/tracker.py log --failed
+python3 -I src/tracker.py tick --dry-run     # preview what is due, changes nothing
+```
+
+## Back up the database
+
+```bash
+python3 -I -c "import sqlite3; s=sqlite3.connect('/opt/data/home/data/bmo.db'); s.backup(sqlite3.connect('/opt/data/home/data/old/bmo.backup.db'))"
+```
+
+## Before changing the code
+
+1. Run the tests: `python3 -m unittest discover -s tests`.
+2. Work on the `bmo` branch and open a pull request into `master`.
+3. A schema change needs a migration in `conn()` and a bump of `PRAGMA user_version`. Back up the database first and add a migration test.
+
+## Troubleshooting
+
+- **Reminder did not arrive:** run `tick --dry-run` to see whether it is due, then `log ID` to see what happened. Check that the Hermes gateway service is running, because it also runs the cron scheduler.
+- **Instruction stuck as upcoming:** the watchdog marks it interrupted 30 minutes after it fired. Use `log ID` to see the last event.
+- **Wrong time:** all times are CAT. The server clock is UTC.
