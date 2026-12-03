@@ -23,7 +23,7 @@ Hermes cron runs `scripts/tick.sh` every 15 minutes. The script prints the items
 The CLI is a single Python file with no dependencies beyond the standard library (Python 3.10 or later, SQLite 3.35 or later).
 
 ```bash
-export HERMES_HOME=/opt/data        # the database lives at $HERMES_HOME/home/data/bmo.db
+export HERMES_HOME=/opt/data        # the database lives at $HERMES_HOME/home/data/ontrack.db
 python3 -I src/ontrack.py add fights 2027-02-13 "Merab vs Johnson" --followup --ask "Did you watch it?"
 python3 -I src/ontrack.py list
 python3 -I src/ontrack.py tick --dry-run

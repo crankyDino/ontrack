@@ -5,7 +5,7 @@ All commands assume `export HERMES_HOME=/opt/data` and are run from the repo roo
 ## Where things live
 
 - Code: `/opt/data/home/source/ontrack`. The live scripts `/opt/data/scripts/ontrack.py` and `/opt/data/scripts/ontrack-tick.sh` are thin wrapper files that call into this repo, so the checked-out branch is what runs. They are real files because the Hermes cron scheduler rejects symlinks that point outside `/opt/data/scripts`.
-- Database: `/opt/data/home/data/bmo.db`.
+- Database: `/opt/data/home/data/ontrack.db`.
 - Backups of older schema versions: `/opt/data/home/data/old/`.
 - Cron job: `OnTrack tick (every 15 min)`. Check it with the Hermes cron list.
 
@@ -21,7 +21,7 @@ python3 -I src/ontrack.py tick --dry-run     # preview what is due, changes noth
 ## Back up the database
 
 ```bash
-python3 -I -c "import sqlite3; s=sqlite3.connect('/opt/data/home/data/bmo.db'); s.backup(sqlite3.connect('/opt/data/home/data/old/bmo.backup.db'))"
+python3 -I -c "import sqlite3; s=sqlite3.connect('/opt/data/home/data/ontrack.db'); s.backup(sqlite3.connect('/opt/data/home/data/old/ontrack.backup.db'))"
 ```
 
 ## Before changing the code

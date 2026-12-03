@@ -4,7 +4,7 @@
 
 - **`src/ontrack.py`:** the only code. A command-line tool that reads and writes the database.
 - **`scripts/tick.sh`:** the cron entry point. It runs `ontrack.py tick`.
-- **SQLite database:** `$HERMES_HOME/home/data/bmo.db`, in WAL mode.
+- **SQLite database:** `$HERMES_HOME/home/data/ontrack.db`, in WAL mode.
 - **Hermes cron job `OnTrack tick (every 15 min)`:** runs the script and wakes BMO only when the script prints items.
 - **`ontrack` skill:** tells BMO how to use the CLI and how to act on tick output.
 

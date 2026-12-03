@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OnTrack, Ashley's tracker: reminders, instructions and watch/do lists in SQLite, with an event log.
-DB: /opt/data/home/data/bmo.db (tables: items, item_events). All times are Africa/Johannesburg (CAT, UTC+2).
+DB: /opt/data/home/data/ontrack.db (tables: items, item_events). All times are Africa/Johannesburg (CAT, UTC+2).
 
 Types:   reminder    static text, sent to Ashley as-is
          instruction static text BMO must read and carry out when it comes due
@@ -35,7 +35,7 @@ but still tracks its status and follow-up.
 import argparse, os, re, sqlite3, sys
 from datetime import datetime, timedelta, timezone
 
-DB = os.path.join(os.environ.get("HERMES_HOME", "/opt/data"), "home/data/bmo.db")
+DB = os.path.join(os.environ.get("HERMES_HOME", "/opt/data"), "home/data/ontrack.db")
 CAT = timezone(timedelta(hours=2))
 nowfull = lambda: datetime.now(CAT).replace(tzinfo=None, microsecond=0)
 now = lambda: nowfull().replace(second=0)

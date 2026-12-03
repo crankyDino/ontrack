@@ -14,6 +14,6 @@ Use one SQLite file in WAL mode.
 
 - No server process, no idle RAM, no extra service to upgrade or back up.
 - SQLite ships with Python, so there is nothing to install.
-- Backups use `sqlite3 bmo.db ".backup file"` or Python's `Connection.backup`. A plain copy can miss data while WAL is active.
+- Backups use `sqlite3 ontrack.db ".backup file"` or Python's `Connection.backup`. A plain copy can miss data while WAL is active.
 - SQLite has no network access. Querying from a desktop or phone needs a separate read-only layer. That is a separate decision and is not made yet.
 - If several tools need to write at once, or the data outgrows one file, revisit this and move to Postgres.

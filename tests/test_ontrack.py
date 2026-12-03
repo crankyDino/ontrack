@@ -17,7 +17,7 @@ class OnTrackCase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
-        self.db_path = os.path.join(self.home.name, "home", "data", "bmo.db")
+        self.db_path = os.path.join(self.home.name, "home", "data", "ontrack.db")
 
     def run_cli(self, *args, ok=True):
         r = subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True,
