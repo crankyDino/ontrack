@@ -30,6 +30,14 @@ python3 -I -c "import sqlite3; s=sqlite3.connect('$HERMES_HOME/home/data/ontrack
 2. Work on the `bmo` branch and open a pull request into `master`.
 3. A schema change needs a migration in `conn()` and a bump of `PRAGMA user_version`. Back up the database first and add a migration test.
 
+## Personal-data guard
+
+`scripts/pii_scan.py` fails if a banned term appears in the repo. The terms are never stored in the repo.
+
+- **CI:** the `pii-scan` job reads the repository secret `PII_TERMS` (one term per line) and scans every commit. With no secret set it fails, on purpose.
+- **Local:** a pre-commit hook runs `pii_scan.py --staged` with `PII_TERMS_FILE` pointing at a private terms file. Install it with `scripts/install-hooks.sh <terms-file>`.
+- A hit prints the file and line, never the term.
+
 ## Troubleshooting
 
 - **Reminder did not arrive:** run `tick --dry-run` to see whether it is due, then `log ID` to see what happened. Check that the Hermes gateway service is running, because it also runs the cron scheduler.
