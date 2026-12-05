@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+    branches: [bmo]
+  pull_request:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tests -v
+  pii-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan history for banned terms
+        env:
+          PII_TERMS: ${{ secrets.PII_TERMS }}
+        run: python3 -I scripts/pii_scan.py --history
