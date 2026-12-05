@@ -1,0 +1,52 @@
+# Architecture overview
+
+## Components
+
+- **`src/ontrack.py`:** the only code. A command-line tool that reads and writes the database.
+- **`scripts/tick.sh`:** the cron entry point. It runs `ontrack.py tick`.
+- **SQLite database:** `$HERMES_HOME/home/data/ontrack.db`, in WAL mode.
+- **Hermes cron job `OnTrack tick (every 15 min)`:** runs the script and wakes BMO only when the script prints items.
+- **`ontrack` skill:** tells BMO how to use the CLI and how to act on tick output.
+
+## Data model
+
+Table `items`, one row per thing:
+
+- `collection`: what it is (fights, movies, albums, misc).
+- `type`: `reminder` (send the text as it is) or `instruction` (BMO carries the text out).
+- `message`: the static text.
+- `due_date`, `remind_at`: the event date, and the date and time (in `ONTRACK_TZ`) to send the reminder.
+- `followup`, `question`, `ask_at`: whether to ask once after the due date, what to ask, and an optional extra time to ask again.
+- `cron_job_id`: set when a precision cron job also covers the item. The tick then skips sending it.
+- `retry_delay_min`, `retry_max`: retry settings for instructions. A delay of 0 means ask the user.
+- `status`: `upcoming`, `asked`, `done`, `open` (not done yet) or `failed`.
+
+Table `item_events`, one row per thing that happens to an item: `reminder_sent`, `fired`, `started`, `succeeded`, `failed`, `interrupted`, `retry_scheduled`, `followup_sent`, `asked_user`, `status_set`, `manual_retry`, `cron_owned`.
+
+Retry counts and last errors come from this log. They are not stored on the item, so they cannot drift.
+
+## The tick
+
+Each run does four things in order:
+
+1. **Watchdog.** An instruction that was fired or started, and has no result after 30 minutes, is logged as `interrupted` and handled like a failure.
+2. **Due items.** Anything with `remind_at` in the past that has not been sent is printed and marked sent. Overdue items are sent with `(sent late)`. A plain reminder with no follow-up becomes `done`.
+3. **Follow-ups.** Items with `followup` set are asked about once at 18:00 the day after `due_date`.
+4. **Failed instructions.** Each is reported once, so BMO can ask the user whether to retry.
+
+If nothing is due, it prints `{"wakeAgent": false}`.
+
+## Instruction lifecycle
+
+```
+tick prints INSTRUCTION  ->  BMO: start ID  ->  does the work  ->  done ID  |  fail ID
+fail ID: delay > 0 and retries left  ->  retry_scheduled, tick re-fires after the delay
+         delay 0 or no retries left  ->  status failed, next tick prints FAILED, BMO asks the user
+retry ID (user said yes)             ->  re-fires on the next tick, retry budget resets
+```
+
+## Failure behavior
+
+- **Gateway down:** nothing fires. Items that came due are sent on the first tick after it returns.
+- **Run lost mid-task:** the watchdog catches it after 30 minutes.
+- **Database upgrades:** `conn()` migrates old databases on the first run and sets `PRAGMA user_version`. The current version is 3.
