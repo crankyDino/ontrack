@@ -4,7 +4,7 @@ DB: $HERMES_HOME/home/data/ontrack.db (tables: items, item_events). All times us
 
 Types:   reminder    static text, sent to the user as-is
          instruction static text BMO must read and carry out when it comes due
-Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply in 24h, or deferred twice)
+Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply after the last ask, or deferred twice)
          review   BMO finished and the user still has to check the result (done ID RESULT --review); `set ID done` approves
          conflict set only by the Notion sync when both sides changed an item; resolved by the user
          instructions can also end as `failed` (retries used up or retry delay 0; the user is asked once)
@@ -32,7 +32,7 @@ Commands:
 Retry policy (instructions): retry_delay_min=0 -> ask the user after a failure. retry_delay_min>0 -> re-fire after
 that delay, up to retry_max retries (default 2, so 3 attempts). An instruction that was fired/started but never
 reported done/fail within 30 minutes is logged `interrupted` and treated as a failure.
-Follow-ups: items added with --followup are asked about ONCE at 18:00 the day after DATE.
+Follow-ups: reminders ask by default (--no-followup for pure FYI), at 18:00 the day after DATE, then again every --ask-every hours (default 24) up to --asks times (default 2, cap 3); unanswered 24h after the last ask, the item is archived. Asks only go out 08:00-20:00. Any `set` resets the count.
 --cron marks an item that also has a precision cron job; tick then does not send it (no double ping)
 but still tracks its status and follow-up.
 """
@@ -42,12 +42,16 @@ from zoneinfo import ZoneInfo
 
 DB = os.path.join(os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")), "home/data/ontrack.db")
 TZ = ZoneInfo(os.environ.get("ONTRACK_TZ", "UTC"))
-nowfull = lambda: datetime.now(TZ).replace(tzinfo=None, microsecond=0)
+# ONTRACK_NOW ("YYYY-MM-DD HH:MM") fixes the clock and exists for tests only.
+nowfull = lambda: (datetime.strptime(os.environ["ONTRACK_NOW"], "%Y-%m-%d %H:%M") if os.environ.get("ONTRACK_NOW")
+                   else datetime.now(TZ).replace(tzinfo=None, microsecond=0))
 now = lambda: nowfull().replace(second=0)
 fmt = lambda d: d.strftime("%Y-%m-%d %H:%M")
 WATCHDOG = timedelta(minutes=30)
-ARCHIVE_AFTER = timedelta(hours=24)  # an unanswered follow-up is archived after this long
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+MAX_ASKS = 3  # hard cap on asks per item, whatever the item says
+ASK_START, ASK_END = (int(x) for x in os.environ.get("ONTRACK_ASK_HOURS", "8-20").split("-"))  # asks are only sent in this local-hour window
+in_ask_window = lambda d: ASK_START <= d.hour < ASK_END
 MAX_DEFERRALS = 2  # `set ID open` this many times archives the item
 
 ITEMS = """
@@ -67,6 +71,8 @@ CREATE TABLE IF NOT EXISTS {name} (
   cron_job_id TEXT,
   retry_delay_min INTEGER NOT NULL DEFAULT 0,
   retry_max INTEGER NOT NULL DEFAULT 2,
+  asks INTEGER NOT NULL DEFAULT 2,
+  ask_every_h INTEGER NOT NULL DEFAULT 24,
   status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict')),
   added TEXT, updated TEXT
 );
@@ -121,6 +127,11 @@ def conn():
         c.executescript("BEGIN;" + ITEMS.format(name="items_new") +
                         f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items;"
                         "DROP TABLE items; ALTER TABLE items_new RENAME TO items; COMMIT;")
+    if has_items and ver < 5:  # v4 -> v5: repeat-ask settings
+        have = {r[1] for r in c.execute("PRAGMA table_info(items)")}
+        for col, ddl in (("asks", "INTEGER NOT NULL DEFAULT 2"), ("ask_every_h", "INTEGER NOT NULL DEFAULT 24")):
+            if col not in have:
+                c.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
     c.executescript(ITEMS.format(name="items") + EVENTS)
     c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return c
@@ -149,6 +160,12 @@ def count_events(db, iid, events):
                       (iid, window_start(db, iid), *events)).fetchone()[0]
 
 
+def asks_sent(db, iid):
+    """Follow-up asks sent since the user last answered (any status_set, retry or conflict resolution resets it)."""
+    reset = db.execute("SELECT COALESCE(MAX(id),0) FROM item_events WHERE item_id=? AND event IN ('status_set','manual_retry','conflict_resolved')", (iid,)).fetchone()[0]
+    return db.execute("SELECT COUNT(*), MAX(ts) FROM item_events WHERE item_id=? AND event='followup_sent' AND id>?", (iid, reset)).fetchone()
+
+
 def apply_failure(db, r, reason, kind):
     """Log a failed/interrupted attempt, then retry later or escalate to the user."""
     today = now().strftime("%Y-%m-%d")
@@ -173,12 +190,15 @@ def main():
     a.add_argument("--message", default=""); a.add_argument("--detail", default="")
     a.add_argument("--at", default="09:00"); a.add_argument("--remind-at")
     a.add_argument("--no-remind", action="store_true")
-    a.add_argument("--followup", action="store_true"); a.add_argument("--ask", default="Did you get to it?")
+    a.add_argument("--followup", action=argparse.BooleanOptionalAction, default=None, help="ask whether it got done (default: on for reminders, off for instructions)")
+    a.add_argument("--ask", default="Did you get to it?")
+    a.add_argument("--asks", type=int, default=2); a.add_argument("--ask-every", type=int, default=24, help="hours between asks")
     a.add_argument("--cron"); a.add_argument("--retry-delay", type=int, default=0); a.add_argument("--retry-max", type=int, default=2)
     e = sub.add_parser("edit")
     e.add_argument("id"); e.add_argument("--message"); e.add_argument("--type", choices=["reminder", "instruction"])
     e.add_argument("--remind-at"); e.add_argument("--cron")
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
+    e.add_argument("--asks", type=int); e.add_argument("--ask-every", type=int)
     s = sub.add_parser("set")
     s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived"])
     s.add_argument("--via", default="")
@@ -207,12 +227,17 @@ def main():
         datetime.strptime(args.date, "%Y-%m-%d")
         remind_at = None if args.no_remind else dt(args.remind_at or f"{args.date} {args.at}")
         iid = re.sub(r"[^a-z0-9]+", "-", f"{args.date}-{args.title}".lower()).strip("-")[:60]
+        if not 1 <= args.asks <= MAX_ASKS:
+            sys.exit(f"asks must be 1 to {MAX_ASKS}: at most {MAX_ASKS} asks per item")
+        if args.ask_every < 1:
+            sys.exit("ask-every must be at least 1 hour")
+        followup = (args.type == "reminder") if args.followup is None else args.followup
         msg = args.message or (args.title + (f"\n{args.detail}" if args.detail else ""))
         try:
-            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,added) "
-                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,added) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (iid, args.collection, args.title, args.detail, args.type, msg, args.date, remind_at,
-                        int(args.followup), args.ask, args.cron, args.retry_delay, args.retry_max, today))
+                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, today))
         except sqlite3.IntegrityError:
             sys.exit(f"already exists: {iid}")
         db.commit(); print(f"added {iid}  remind_at={remind_at}  type={args.type}  cron={args.cron}")
@@ -225,6 +250,12 @@ def main():
         if args.cron is not None: sets.append("cron_job_id=?"); par.append(None if args.cron == "none" else args.cron)
         if args.retry_delay is not None: sets.append("retry_delay_min=?"); par.append(args.retry_delay)
         if args.retry_max is not None: sets.append("retry_max=?"); par.append(args.retry_max)
+        if args.asks is not None:
+            if not 1 <= args.asks <= MAX_ASKS: sys.exit(f"asks must be 1 to {MAX_ASKS}: at most {MAX_ASKS} asks per item")
+            sets.append("asks=?"); par.append(args.asks)
+        if args.ask_every is not None:
+            if args.ask_every < 1: sys.exit("ask-every must be at least 1 hour")
+            sets.append("ask_every_h=?"); par.append(args.ask_every)
         db.execute(f"UPDATE items SET {', '.join(sets)} WHERE id=?", par + [args.id])
         db.commit(); print(f"edited {args.id}")
     elif args.cmd == "set":
@@ -322,22 +353,30 @@ def main():
                 # a plain reminder with no follow-up is finished once delivered; an instruction stays until `done`/`fail`
                 new = "done" if (r["type"] == "reminder" and not r["followup"]) else r["status"]
                 db.execute("UPDATE items SET reminded=1, status=?, updated=? WHERE id=?", (new, today, r["id"]))
-        # 3. one-time follow-ups
-        for r in db.execute(
-                "SELECT * FROM items WHERE (followup=1 AND status='upcoming' AND datetime(due_date, '+1 day', '+18 hours')<=?) "
-                "OR (status IN ('asked','open') AND ask_at IS NOT NULL AND ask_at<=?) ORDER BY due_date", (n_, n_)).fetchall():
-            out.append(f"FOLLOWUP {r['id']}: {r['title']}: {r['question']}")
+        # 3. follow-up asks. Automatic asks only go out in the ask window (default 08:00-20:00); an explicit ask-at time is exempt.
+        win = in_ask_window(nowfull())
+        due_asks = db.execute("SELECT * FROM items WHERE followup=1 AND status='upcoming' AND datetime(due_date, '+1 day', '+18 hours')<=? ORDER BY due_date", (n_,)).fetchall() if win else []
+        due_asks += db.execute("SELECT * FROM items WHERE status IN ('asked','open') AND ask_at IS NOT NULL AND ask_at<=? ORDER BY due_date", (n_,)).fetchall()
+        for r in due_asks:
+            sent, _ = asks_sent(db, r["id"])
+            out.append(f"FOLLOWUP {r['id']}: {r['title']}: {r['question']} (ask {sent + 1} of {min(r['asks'], MAX_ASKS)})")
             if not dry:
                 db.execute("UPDATE items SET status='asked', ask_at=NULL, updated=? WHERE id=?", (today, r["id"]))
                 log(db, r["id"], "followup_sent")
-        # 3b. a follow-up nobody answered within 24h is archived
-        for r in db.execute("SELECT i.id, i.title, (SELECT MAX(ts) FROM item_events e WHERE e.item_id=i.id AND e.event='followup_sent') AS asked_ts "
-                            "FROM items i WHERE i.status='asked'").fetchall():
-            if r["asked_ts"] and nowfull() - datetime.strptime(r["asked_ts"], "%Y-%m-%d %H:%M:%S") > ARCHIVE_AFTER:
-                out.append(f"ARCHIVED {r['id']}: {r['title']}: no reply within 24h of the follow-up")
-                if not dry:
-                    db.execute("UPDATE items SET status='archived', updated=? WHERE id=?", (today, r["id"]))
-                    log(db, r["id"], "archived", "no reply within 24h of the follow-up")
+        # 3b. repeat asks while unanswered; once the last ask has sat unanswered for ask_every_h hours the item is archived
+        if win:
+            for r in db.execute("SELECT * FROM items WHERE status='asked'").fetchall():
+                sent, last = asks_sent(db, r["id"])
+                if not sent or nowfull() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S") < timedelta(hours=r["ask_every_h"]):
+                    continue
+                if sent < min(r["asks"], MAX_ASKS):
+                    out.append(f"FOLLOWUP {r['id']}: {r['title']}: {r['question']} (ask {sent + 1} of {min(r['asks'], MAX_ASKS)}, no answer yet)")
+                    if not dry: log(db, r["id"], "followup_sent")
+                else:
+                    out.append(f"ARCHIVED {r['id']}: {r['title']}: no reply within {r['ask_every_h']}h of the last ask")
+                    if not dry:
+                        db.execute("UPDATE items SET status='archived', updated=? WHERE id=?", (today, r["id"]))
+                        log(db, r["id"], "archived", f"no reply within {r['ask_every_h']}h of ask {sent}")
         # 4. failed instructions: ask the user once
         for r in db.execute("SELECT * FROM items WHERE status='failed' AND ask_at IS NOT NULL AND ask_at<=?", (n_,)).fetchall():
             tries = count_events(db, r["id"], ["failed", "interrupted"])

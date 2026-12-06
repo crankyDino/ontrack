@@ -13,7 +13,13 @@ class FakeNotion:
     def call(self, method, path, body=None):
         if path.endswith("/query"):
             return {"results": [{"id": pid, "archived": p["archived"], "properties": {
-                "OnTrack ID": {"rich_text": [{"plain_text": p["oid"]}]}, "Status": {"status": {"name": p["status"]}}}}
+                "OnTrack ID": {"rich_text": [{"plain_text": p["oid"]}] if p["oid"] else []},
+                "Status": {"status": {"name": p["status"]}},
+                "Name": {"title": [{"plain_text": p.get("name", "")}]},
+                "Due": {"date": {"start": p["due"]} if p.get("due") else None},
+                "Collection": {"select": {"name": p["collection"]} if p.get("collection") else None},
+                "Summary": {"rich_text": [{"plain_text": p.get("summary", "")}] if p.get("summary") else []},
+                "Remind at": {"date": {"start": p["remind"]} if p.get("remind") else None}}}
                 for pid, p in self.pages.items()], "has_more": False}
         if method == "POST" and path == "pages":
             self.n += 1
@@ -47,7 +53,15 @@ class FakeNotion:
 class FakeOps:
     """Stands in for the OnTrack CLI: a dict of statuses plus a log of what was asked of it."""
     def __init__(self, items):
-        self.items, self.log, self.sides = items, [], {}
+        self.items, self.log, self.sides, self.added = items, [], {}, []
+
+    def add_item(self, u):
+        iid = f"new{len(self.added) + 1}"
+        self.added.append(u); self.items[iid] = "upcoming"
+        return row(iid, "upcoming")
+
+    def added_ids(self):
+        return {f"new{i + 1}" for i in range(len(self.added))}
 
     def apply(self, iid, status):
         self.log.append(("set", iid, status)); self.items[iid] = status; return status
@@ -75,7 +89,7 @@ class Harness:
         self.ops, self.type = FakeOps(self.items), type
 
     def run(self):
-        rows = [row("a", self.items["a"], self.type)]
+        rows = [row(i, st, self.type if i == "a" else "reminder") for i, st in self.items.items() if i not in self.ops.added_ids()]
         n, self.state = ns.sync(self.api, "db", rows, "UTC", self.state, self.ops)
         return n
 
@@ -146,6 +160,58 @@ class NotionEditTests(unittest.TestCase):
         self.assertEqual(h.run()["ignored"], 1)
         self.assertEqual(h.items["a"], "upcoming")
         self.assertEqual(h.api.by_oid("a")[0]["status"], "not started")
+
+
+class AdoptTests(unittest.TestCase):
+    def card(self, h, **kw):
+        h.api.n += 1
+        h.api.pages[f"c{h.api.n}"] = {"oid": "", "status": "not started", "name": "Buy lens", "archived": False, **kw}
+
+    def test_new_card_becomes_an_item_and_gets_its_id_written_back(self):
+        h = Harness(); h.run()
+        self.card(h, due="2026-12-20", collection="shop", summary="35mm", remind="2026-12-19T09:00:00.000+02:00")
+        n = h.run()
+        self.assertEqual(n["adopted"], 1)
+        u = h.ops.added[0]
+        self.assertEqual((u["title"], u["due"], u["collection"], u["detail"]), ("Buy lens", "2026-12-20", "shop", "35mm"))
+        self.assertEqual(len(h.api.by_oid("new1")), 1)  # the card now carries an OnTrack ID
+
+    def test_adopted_card_is_not_adopted_twice(self):
+        h = Harness(); h.run(); self.card(h)
+        h.run()
+        self.assertEqual(h.run()["adopted"], 0)
+        self.assertEqual(len(h.ops.added), 1)
+
+    def test_nameless_cards_are_left_alone(self):
+        h = Harness(); h.run(); self.card(h, name="  ")
+        self.assertEqual(h.run()["adopted"], 0)
+
+
+class RealCliAdoptTests(unittest.TestCase):
+    """CliOps.add_item against the real OnTrack CLI and a throwaway database."""
+    def setUp(self):
+        import tempfile
+        self.home = tempfile.TemporaryDirectory(); self.addCleanup(self.home.cleanup)
+        cli = os.path.join(os.path.dirname(__file__), "..", "src", "ontrack.py")
+        self.db = os.path.join(self.home.name, "home", "data", "ontrack.db")
+        self.ops = ns.CliOps(cli, self.db, {**os.environ, "HERMES_HOME": self.home.name, "ONTRACK_TZ": "Etc/GMT-2"})
+
+    def card(self, **kw):
+        return {"page_id": "p", "status": "not started", "title": "Buy lens", "due": "2026-12-20", "remind_at": None,
+                "collection": None, "detail": "", **kw}
+
+    def test_defaults_for_a_bare_card(self):
+        r = self.ops.add_item(self.card())
+        self.assertEqual((r["collection"], r["due_date"], r["remind_at"], r["status"], r["followup"]), ("notion", "2026-12-20", None, "upcoming", 1))
+
+    def test_remind_at_is_converted_to_local_time_and_status_is_kept(self):
+        r = self.ops.add_item(self.card(remind_at="2026-12-19T07:30:00.000+00:00", status="done", collection="shop"))
+        self.assertEqual((r["remind_at"], r["status"], r["collection"]), ("2026-12-19 09:30", "done", "shop"))
+
+    def test_same_title_and_date_gets_a_suffix_instead_of_failing(self):
+        self.ops.add_item(self.card())
+        r = self.ops.add_item(self.card())
+        self.assertEqual(r["title"], "Buy lens (notion)")
 
 
 class ConflictTests(unittest.TestCase):
