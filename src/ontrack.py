@@ -14,7 +14,9 @@ Commands:
         [--at HH:MM] [--remind-at "YYYY-MM-DD HH:MM"] [--no-remind]
         [--followup] [--ask Q] [--cron JOB_ID] [--retry-delay MIN] [--retry-max N]
   edit ID [--message T] [--type T] [--remind-at DT] [--cron JOB_ID|none] [--retry-delay MIN] [--retry-max N]
-  set ID done|open|upcoming|review|archived  (the user's answers; logged as status_set)
+  set ID done|open|upcoming|review|archived [--via notion]  (the user's answers; logged as status_set)
+  conflict ID OURS THEIRS           freeze an item both sides changed (the Notion sync calls this)
+  resolve ID ours|theirs [--via X]  settle a conflict by keeping one side
   ask-at ID "YYYY-MM-DD[ HH:MM]"    ask about it once more at that time
   list [--collection C] [--status S]
   tick [--dry-run]                  run every 15 min by cron; prints what is due, marks it sent
@@ -81,7 +83,7 @@ CREATE INDEX IF NOT EXISTS item_events_item ON item_events(item_id, id);
 CREATE INDEX IF NOT EXISTS items_collection ON items(collection, due_date);
 """
 # events: reminder_sent fired started succeeded failed interrupted retry_scheduled followup_sent asked_user
-#         status_set manual_retry cron_owned archived
+#         status_set manual_retry cron_owned archived conflict conflict_resolved notion_edit_ignored
 
 
 def conn():
@@ -179,6 +181,10 @@ def main():
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
     s = sub.add_parser("set")
     s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived"])
+    s.add_argument("--via", default="")
+    cf = sub.add_parser("conflict"); cf.add_argument("id"); cf.add_argument("ours"); cf.add_argument("theirs")
+    rs = sub.add_parser("resolve"); rs.add_argument("id"); rs.add_argument("keep", choices=["ours", "theirs"]); rs.add_argument("--via", default="")
+    ev = sub.add_parser("event"); ev.add_argument("id"); ev.add_argument("name", choices=["notion_edit_ignored"]); ev.add_argument("detail", nargs="?", default="")
     k = sub.add_parser("ask-at")
     k.add_argument("id"); k.add_argument("when")
     l = sub.add_parser("list")
@@ -225,14 +231,32 @@ def main():
         item(args.id)
         status = args.status
         if status == "open":  # the second deferral archives the item
-            deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail='open'", (args.id,)).fetchone()[0]
+            deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail LIKE 'open%'", (args.id,)).fetchone()[0]
             if deferrals + 1 >= MAX_DEFERRALS:
                 status = "archived"
         db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (status, today, args.id))
-        log(db, args.id, "status_set", args.status)
+        log(db, args.id, "status_set", args.status + (f" via {args.via}" if args.via else ""))
         if status != args.status:
             log(db, args.id, "archived", f"deferred {MAX_DEFERRALS} times")
         db.commit(); print(f"{args.id} -> {status}" + (f" (archived: deferred {MAX_DEFERRALS} times)" if status != args.status else ""))
+    elif args.cmd == "conflict":
+        item(args.id)
+        db.execute("UPDATE items SET status='conflict', updated=? WHERE id=?", (today, args.id))
+        log(db, args.id, "conflict", f"ours={args.ours} theirs={args.theirs}")
+        db.commit(); print(f"{args.id}: conflict (ours={args.ours}, theirs={args.theirs})")
+    elif args.cmd == "resolve":
+        r = item(args.id)
+        if r["status"] != "conflict":
+            sys.exit(f"{args.id} is not in conflict")
+        last = db.execute("SELECT detail FROM item_events WHERE item_id=? AND event='conflict' ORDER BY id DESC LIMIT 1", (args.id,)).fetchone()
+        sides = dict(kv.split("=", 1) for kv in last["detail"].split()) if last else {}
+        if args.keep not in sides:
+            sys.exit(f"{args.id}: no recorded {args.keep} side")
+        db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (sides[args.keep], today, args.id))
+        log(db, args.id, "conflict_resolved", f"kept {args.keep} ({sides[args.keep]})" + (f" via {args.via}" if args.via else ""))
+        db.commit(); print(f"{args.id} -> {sides[args.keep]} (kept {args.keep})")
+    elif args.cmd == "event":
+        item(args.id); log(db, args.id, args.name, args.detail); db.commit(); print(f"{args.id}: logged {args.name}")
     elif args.cmd == "ask-at":
         item(args.id)
         db.execute("UPDATE items SET ask_at=?, updated=? WHERE id=?", (dt(args.when), today, args.id))

@@ -127,3 +127,47 @@ class DeferralTests(OnTrackCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConflictCliTests(OnTrackCase):
+    def item(self):
+        self.run_cli("add", "fights", "2999-01-01", "Fight", "--no-remind")
+        return self.sql("SELECT id FROM items")[0][0]
+
+    def status(self):
+        return self.sql("SELECT status FROM items")[0][0]
+
+    def test_conflict_records_both_sides_and_freezes_the_item(self):
+        iid = self.item()
+        self.run_cli("conflict", iid, "archived", "open")
+        self.assertEqual(self.status(), "conflict")
+        self.assertIn("ours=archived theirs=open", self.run_cli("log", iid))
+        self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
+
+    def test_resolve_keep_ours_and_keep_theirs(self):
+        iid = self.item()
+        self.run_cli("conflict", iid, "archived", "done")
+        self.run_cli("resolve", iid, "ours")
+        self.assertEqual(self.status(), "archived")
+        self.run_cli("conflict", iid, "archived", "done")
+        self.run_cli("resolve", iid, "theirs", "--via", "notion")
+        self.assertEqual(self.status(), "done")
+        self.assertIn("conflict_resolved", self.run_cli("log", iid))
+
+    def test_resolve_needs_a_conflict(self):
+        iid = self.item()
+        r = self.run_cli("resolve", iid, "ours", ok=False)
+        self.assertEqual(self.status(), "upcoming")
+
+    def test_set_via_is_logged_and_still_counts_deferrals(self):
+        iid = self.item()
+        self.run_cli("set", iid, "open", "--via", "notion")
+        self.assertIn("open via notion", self.run_cli("log", iid))
+        self.run_cli("set", iid, "upcoming", "--via", "notion")
+        self.run_cli("set", iid, "open", "--via", "notion")
+        self.assertEqual(self.status(), "archived")
+
+    def test_ignored_notion_edit_can_be_logged(self):
+        iid = self.item()
+        self.run_cli("event", iid, "notion_edit_ignored", "instruction items are managed by BMO")
+        self.assertIn("notion_edit_ignored", self.run_cli("log", iid))
