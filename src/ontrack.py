@@ -6,15 +6,16 @@ Types:   reminder    static text, sent to the user as-is
          instruction static text BMO must read and carry out when it comes due
 Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply after the last ask, or deferred twice)
          review   BMO finished and the user still has to check the result (done ID RESULT --review); `set ID done` approves
+         other    a list entry (watch list, reading list) with no lifecycle: never asked, never archived; move it to any status when it matters
          conflict set only by the Notion sync when both sides changed an item; resolved by the user
          instructions can also end as `failed` (retries used up or retry delay 0; the user is asked once)
 
 Commands:
   add COLLECTION DATE TITLE [--type reminder|instruction] [--message TEXT] [--detail D]
         [--at HH:MM] [--remind-at "YYYY-MM-DD HH:MM"] [--no-remind]
-        [--followup] [--ask Q] [--cron JOB_ID] [--retry-delay MIN] [--retry-max N]
+        [--status other] [--followup] [--ask Q] [--cron JOB_ID] [--retry-delay MIN] [--retry-max N]
   edit ID [--message T] [--type T] [--remind-at DT] [--cron JOB_ID|none] [--retry-delay MIN] [--retry-max N]
-  set ID done|open|upcoming|review|archived [--via notion]  (the user's answers; logged as status_set)
+  set ID done|open|upcoming|review|archived|other [--via notion]  (the user's answers; logged as status_set)
   conflict ID OURS THEIRS           freeze an item both sides changed (the Notion sync calls this)
   resolve ID ours|theirs [--via X]  settle a conflict by keeping one side
   ask-at ID "YYYY-MM-DD[ HH:MM]"    ask about it once more at that time
@@ -48,7 +49,7 @@ nowfull = lambda: (datetime.strptime(os.environ["ONTRACK_NOW"], "%Y-%m-%d %H:%M"
 now = lambda: nowfull().replace(second=0)
 fmt = lambda d: d.strftime("%Y-%m-%d %H:%M")
 WATCHDOG = timedelta(minutes=30)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_ASKS = 3  # hard cap on asks per item, whatever the item says
 ASK_START, ASK_END = (int(x) for x in os.environ.get("ONTRACK_ASK_HOURS", "8-20").split("-"))  # asks are only sent in this local-hour window
 in_ask_window = lambda d: ASK_START <= d.hour < ASK_END
@@ -73,7 +74,7 @@ CREATE TABLE IF NOT EXISTS {name} (
   retry_max INTEGER NOT NULL DEFAULT 2,
   asks INTEGER NOT NULL DEFAULT 2,
   ask_every_h INTEGER NOT NULL DEFAULT 24,
-  status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict')),
+  status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict','other')),
   added TEXT, updated TEXT
 );
 """
@@ -132,6 +133,11 @@ def conn():
         for col, ddl in (("asks", "INTEGER NOT NULL DEFAULT 2"), ("ask_every_h", "INTEGER NOT NULL DEFAULT 24")):
             if col not in have:
                 c.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
+    if has_items and 4 <= ver < 6:  # v4/v5 -> v6: widen the status CHECK again (other)
+        cols = "id,collection,title,detail,type,message,due_date,remind_at,reminded,followup,question,ask_at,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,status,added,updated"
+        c.executescript("BEGIN;" + ITEMS.format(name="items_new") +
+                        f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items;"
+                        "DROP TABLE items; ALTER TABLE items_new RENAME TO items; COMMIT;")
     c.executescript(ITEMS.format(name="items") + EVENTS)
     c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return c
@@ -192,6 +198,7 @@ def main():
     a.add_argument("--no-remind", action="store_true")
     a.add_argument("--followup", action=argparse.BooleanOptionalAction, default=None, help="ask whether it got done (default: on for reminders, off for instructions)")
     a.add_argument("--ask", default="Did you get to it?")
+    a.add_argument("--status", default="upcoming", choices=["upcoming", "other"], help="other = a list entry with no lifecycle")
     a.add_argument("--asks", type=int, default=2); a.add_argument("--ask-every", type=int, default=24, help="hours between asks")
     a.add_argument("--cron"); a.add_argument("--retry-delay", type=int, default=0); a.add_argument("--retry-max", type=int, default=2)
     e = sub.add_parser("edit")
@@ -200,7 +207,7 @@ def main():
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
     e.add_argument("--asks", type=int); e.add_argument("--ask-every", type=int)
     s = sub.add_parser("set")
-    s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived"])
+    s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived", "other"])
     s.add_argument("--via", default="")
     cf = sub.add_parser("conflict"); cf.add_argument("id"); cf.add_argument("ours"); cf.add_argument("theirs")
     rs = sub.add_parser("resolve"); rs.add_argument("id"); rs.add_argument("keep", choices=["ours", "theirs"]); rs.add_argument("--via", default="")
@@ -234,10 +241,10 @@ def main():
         followup = (args.type == "reminder") if args.followup is None else args.followup
         msg = args.message or (args.title + (f"\n{args.detail}" if args.detail else ""))
         try:
-            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,added) "
-                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,status,added) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (iid, args.collection, args.title, args.detail, args.type, msg, args.date, remind_at,
-                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, today))
+                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, args.status, today))
         except sqlite3.IntegrityError:
             sys.exit(f"already exists: {iid}")
         db.commit(); print(f"added {iid}  remind_at={remind_at}  type={args.type}  cron={args.cron}")

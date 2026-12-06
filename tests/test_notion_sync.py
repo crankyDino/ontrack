@@ -96,7 +96,7 @@ class Harness:
 
 class MappingTests(unittest.TestCase):
     def test_every_status_has_a_board_name(self):
-        for s in ("upcoming", "asked", "done", "open", "failed", "review", "archived", "conflict"):
+        for s in ("upcoming", "asked", "done", "open", "failed", "review", "archived", "conflict", "other"):
             self.assertIn(s, ns.STATUS)
 
     def test_remind_at_carries_timezone_and_clears_when_absent(self):
@@ -144,6 +144,15 @@ class NotionEditTests(unittest.TestCase):
         h.ops.apply = lambda iid, st: (h.items.__setitem__(iid, "archived"), "archived")[1]  # CLI archives on the 2nd deferral
         h.run()
         self.assertEqual(h.api.by_oid("a")[0]["status"], "archived")
+
+    def test_dragging_to_other_and_back_is_accepted(self):
+        h = Harness(); h.run()
+        h.api.edit("a", "other")
+        self.assertEqual(h.run()["applied"], 1)
+        self.assertEqual(h.items["a"], "other")
+        h.api.edit("a", "done")
+        h.run()
+        self.assertEqual(h.items["a"], "done")
 
     def test_system_owned_statuses_are_ignored_and_restored(self):
         for dragged in ("in-progress", "failed", "conflict"):
