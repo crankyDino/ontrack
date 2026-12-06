@@ -41,7 +41,8 @@ Each run does four things in order:
 2. **Due items.** Anything with `remind_at` in the past that has not been sent is printed and marked sent. Overdue items are sent with `(sent late)`. A plain reminder with no follow-up becomes `done`.
 3. **Follow-ups.** Items with `followup` set are asked about once at 18:00 the day after `due_date`.
 4. **Failed instructions.** Each is reported once, so BMO can ask the user whether to retry.
-5. **Archiving.** An item still `asked` 24 hours after its follow-up is archived and reported once.
+5. **Repeat asks and archiving.** An unanswered `asked` item is asked again every `ask_every_h` hours (default 24) until `asks` asks have gone out (default 2, hard cap 3). Once the last ask has sat unanswered for `ask_every_h` hours the item is archived and reported once. Any `set` resets the count. Asks and the archive notice only go out between 08:00 and 20:00 (`ONTRACK_ASK_HOURS`); an explicit `ask-at` time is exempt.
+6. **Reminders wait for an answer.** A reminder is not finished by delivery. It follows up like any other item unless added with `--no-followup`. Instructions default to no follow-up.
 
 If nothing is due, it prints `{"wakeAgent": false}`.
 

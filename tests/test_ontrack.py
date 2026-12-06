@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "src", "ontrack.py")
 os.environ["ONTRACK_TZ"] = "Etc/GMT-2"
+os.environ["ONTRACK_ASK_HOURS"] = "0-24"  # tests run at any time of day; quiet hours have their own tests
 TZ = ZoneInfo("Etc/GMT-2")
 
 
@@ -59,13 +60,19 @@ class ReminderTests(OnTrackCase):
         self.run_cli("add", "misc", "2999-01-01", "Later", "--remind-at", "2999-01-01 09:00")
         self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
 
-    def test_plain_reminder_is_done_after_delivery(self):
-        self.run_cli("add", "misc", cat().strftime("%Y-%m-%d"), "Rent", "--remind-at", self.past())
+    def test_reminder_with_no_followup_is_done_after_delivery(self):
+        self.run_cli("add", "misc", cat().strftime("%Y-%m-%d"), "FYI", "--remind-at", self.past(), "--no-followup")
         self.run_cli("tick")
         self.assertEqual(self.sql("SELECT status FROM items")[0][0], "done")
 
+    def test_reminder_waits_for_an_answer_by_default(self):
+        self.run_cli("add", "misc", cat().strftime("%Y-%m-%d"), "Rent", "--remind-at", self.past())
+        self.run_cli("tick")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "upcoming")
+        self.assertEqual(self.sql("SELECT followup FROM items")[0][0], 1)
+
     def test_cron_owned_item_is_not_sent_but_is_tracked(self):
-        self.run_cli("add", "misc", cat().strftime("%Y-%m-%d"), "Precise", "--remind-at", self.past(), "--cron", "abc123")
+        self.run_cli("add", "misc", cat().strftime("%Y-%m-%d"), "Precise", "--remind-at", self.past(), "--cron", "abc123", "--no-followup")
         self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
         self.assertEqual(self.sql("SELECT event FROM item_events")[0][0], "cron_owned")
         self.assertEqual(self.sql("SELECT status FROM items")[0][0], "done")
@@ -167,7 +174,7 @@ class MigrationTests(OnTrackCase):
         """)
         c.commit(); c.close()
         self.assertIn("Old fight", self.run_cli("list"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 4)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 5)
         self.assertEqual(self.sql("SELECT retry_max FROM items")[0][0], 2)
 
 

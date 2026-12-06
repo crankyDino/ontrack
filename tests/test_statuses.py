@@ -28,7 +28,7 @@ class MigrationV4Tests(OnTrackCase):
     def test_v3_migrates_keeping_rows_events_and_settings(self):
         self.make_v3()
         self.assertIn("Old fight", self.run_cli("list"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 4)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 5)
         self.assertEqual(self.sql("SELECT retry_delay_min, retry_max, status FROM items")[0], (15, 4, "open"))
         self.assertEqual(self.sql("SELECT count(*) FROM item_events")[0][0], 1)
 
@@ -36,7 +36,7 @@ class MigrationV4Tests(OnTrackCase):
         self.make_v3()
         self.run_cli("list")
         old = os.path.join(os.path.dirname(self.db_path), "old")
-        backups = [f for f in os.listdir(old) if f.startswith("ontrack.pre-v4")]
+        backups = [f for f in os.listdir(old) if f.startswith("ontrack.pre-v")]
         self.assertEqual(len(backups), 1)
         b = sqlite3.connect(os.path.join(old, backups[0]))
         self.assertEqual(b.execute("PRAGMA user_version").fetchone()[0], 3)
@@ -68,7 +68,7 @@ class ReviewTests(OnTrackCase):
 
 class ArchiveRuleTests(OnTrackCase):
     def asked_item(self):
-        self.run_cli("add", "fights", cat(days=-2).strftime("%Y-%m-%d"), "Fight", "--followup", "--no-remind")
+        self.run_cli("add", "fights", cat(days=-2).strftime("%Y-%m-%d"), "Fight", "--followup", "--no-remind", "--asks", "1")
         self.assertIn("FOLLOWUP", self.run_cli("tick"))
         return self.sql("SELECT id FROM items")[0][0]
 

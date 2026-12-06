@@ -46,6 +46,7 @@ python3 -I -c "import sqlite3; s=sqlite3.connect('$HERMES_HOME/home/data/ontrack
 - **Accepted from Notion:** `not started`, `parked`, `review`, `done`, `archived`. They are applied through the CLI, so the event log records `via notion`.
 - **Ignored from Notion:** `in-progress`, `failed` and `conflict` are system-owned. Instruction items are managed by BMO. These edits are logged as `notion_edit_ignored` and overwritten.
 - **Conflict:** if you and OnTrack both changed an item to different statuses, it becomes `conflict` and Notion shows two pages, `[ours: X]` and `[notion: Y]`. Delete the one to discard, or run `ontrack.py resolve ID ours|theirs`. The next sync cleans up.
+- **New cards:** a card created in Notion with no OnTrack ID is adopted. OnTrack creates the item (collection `notion` unless set, due today unless set, a reminder only if `Remind at` is set) and writes the ID back. From then on OnTrack tracks it.
 - **Cron:** with `NOTION_CRON=1` the script prints `{"wakeAgent": false}` unless there is something to tell the user.
 
 ## Troubleshooting

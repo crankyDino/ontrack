@@ -12,6 +12,8 @@ Items are matched by the "OnTrack ID" property. Each run pulls the board, then p
 - OnTrack change, Notion unchanged: pushed.
 - Both changed to different values: the item becomes `conflict`. Two pages appear, "[ours: X]" and
   "[notion: Y]". Delete the one to discard, or run `ontrack.py resolve ID ours|theirs`.
+- A card created in Notion with no OnTrack ID is adopted: OnTrack creates the item (collection defaults to "notion",
+  due date to today, no reminder unless "Remind at" is set), writes the ID back, and tracks it from then on.
 - Instructions are managed by BMO: Notion edits to them are ignored and overwritten.
 - Statuses the system owns (in-progress, failed, conflict) are ignored when set by hand in Notion.
 Prints one summary line. Exit 0 ok, 1 on API errors.
@@ -64,27 +66,44 @@ def digest(props):
     return hashlib.sha256(json.dumps(props, sort_keys=True).encode()).hexdigest()
 
 
+def plain(prop, kind):
+    return "".join(x.get("plain_text", "") for x in (prop or {}).get(kind) or [])
+
+
 def fetch_pages(api, db_id):
-    """{OnTrack ID: {"page_id", "status"}} for every live page."""
-    pages, cur = {}, None
+    """({OnTrack ID: {"page_id", "status"}}, [cards with no OnTrack ID]) for every live page."""
+    pages, unlinked, cur = {}, [], None
     while True:
         d = api.call("POST", f"databases/{db_id}/query", {"page_size": 100, **({"start_cursor": cur} if cur else {})})
         for r in d["results"]:
             if r.get("archived"):
                 continue
-            rt = r["properties"].get("OnTrack ID", {}).get("rich_text") or []
-            if rt:
-                st = (r["properties"].get("Status", {}).get("status") or {}).get("name")
-                pages[rt[0]["plain_text"]] = {"page_id": r["id"], "status": st}
+            pr = r["properties"]
+            st = (pr.get("Status", {}).get("status") or {}).get("name")
+            oid = plain(pr.get("OnTrack ID"), "rich_text")
+            if oid:
+                pages[oid] = {"page_id": r["id"], "status": st}
+            elif plain(pr.get("Name"), "title").strip():
+                unlinked.append({"page_id": r["id"], "status": st, "title": plain(pr.get("Name"), "title").strip(),
+                                 "due": ((pr.get("Due") or {}).get("date") or {}).get("start"),
+                                 "remind_at": ((pr.get("Remind at") or {}).get("date") or {}).get("start"),
+                                 "collection": ((pr.get("Collection") or {}).get("select") or {}).get("name"),
+                                 "detail": plain(pr.get("Summary"), "rich_text")})
         if not d.get("has_more"):
-            return pages
+            return pages, unlinked
         cur = d["next_cursor"]
 
 
 def sync(api, db_id, rows, tz, state, ops):
     """Pull, reconcile, push. Returns (counts, new_state). `ops` is the OnTrack side (see CliOps)."""
-    pages = fetch_pages(api, db_id)
-    n = dict(created=0, updated=0, unchanged=0, applied=0, ignored=0, conflicts=0, resolved=0)
+    pages, unlinked = fetch_pages(api, db_id)
+    n = dict(created=0, updated=0, unchanged=0, applied=0, ignored=0, conflicts=0, resolved=0, adopted=0)
+    rows = list(rows)
+    for u in unlinked:  # cards made in Notion become OnTrack items; the loop below writes the ID back
+        row = ops.add_item(u)
+        rows.append(row)
+        pages[row["id"]] = {"page_id": u["page_id"], "status": u["status"]}
+        n["adopted"] += 1
     new_state = {}
     ids = {r["id"] for r in rows}
 
@@ -199,6 +218,38 @@ class CliOps:
     def mark_conflict(self, iid, ours, theirs):
         self.run("conflict", iid, ours, theirs)
 
+    def add_item(self, u):
+        """Create an OnTrack item from a Notion card and return its row."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(self.env.get("ONTRACK_TZ", "UTC"))
+        due = (u["due"] or datetime.now(tz).strftime("%Y-%m-%d"))[:10]
+        args = ["add", u["collection"] or "notion", due, u["title"], "--detail", u["detail"]]
+        if u["remind_at"]:
+            t = datetime.fromisoformat(u["remind_at"].replace("Z", "+00:00"))
+            if t.tzinfo:
+                t = t.astimezone(tz)
+            args += ["--remind-at", t.strftime("%Y-%m-%d %H:%M") if len(u["remind_at"]) > 10 else f"{t:%Y-%m-%d} 09:00"]
+        else:
+            args += ["--no-remind"]
+        try:
+            out = self.run(*args)
+        except RuntimeError as e:
+            if "already exists" not in str(e):
+                raise
+            args[3] = u["title"] + " (notion)"
+            out = self.run(*args)
+        iid = out.split()[1]
+        wanted = ACCEPT_FROM_NOTION.get(u["status"])
+        if wanted and wanted != "upcoming":
+            self.run("set", iid, wanted, "--via", "notion")
+        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        c.row_factory = sqlite3.Row
+        try:
+            return dict(c.execute("select * from items where id=?", (iid,)).fetchone())
+        finally:
+            c.close()
+
     def conflict_sides(self, iid):
         c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         try:
@@ -229,6 +280,8 @@ def main():
     cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "ontrack.py")
     ops = CliOps(cli, db_path, {**os.environ, "HERMES_HOME": home})
     try:
+        if not os.path.exists(db_path):
+            ops.run("list")  # first run: let OnTrack create its database
         db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
         rows = [dict(r) for r in db.execute("select * from items order by due_date, id")]
@@ -240,9 +293,9 @@ def main():
     with open(state_file, "w") as f:
         json.dump(new_state, f)
     os.chmod(state_file, 0o600)
-    attention = n["conflicts"] or n["ignored"] or n["applied"] or n["resolved"]
+    attention = n["conflicts"] or n["ignored"] or n["applied"] or n["resolved"] or n["adopted"]
     if os.environ.get("NOTION_CRON"):  # silent unless the agent should tell the user something
-        print(f"NOTION SYNC: {n['applied']} edit(s) applied, {n['conflicts']} conflict(s), {n['resolved']} resolved, "
+        print(f"NOTION SYNC: {n['adopted']} new card(s) adopted into OnTrack, {n['applied']} edit(s) applied, {n['conflicts']} conflict(s), {n['resolved']} resolved, "
               f"{n['ignored']} ignored. Tell the user briefly; for conflicts say which items and how to resolve."
               if attention else '{"wakeAgent": false}')
     else:
