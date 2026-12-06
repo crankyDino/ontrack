@@ -4,7 +4,9 @@ DB: $HERMES_HOME/home/data/ontrack.db (tables: items, item_events). All times us
 
 Types:   reminder    static text, sent to the user as-is
          instruction static text BMO must read and carry out when it comes due
-Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet)
+Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply in 24h, or deferred twice)
+         review   BMO finished and the user still has to check the result (done ID RESULT --review); `set ID done` approves
+         conflict set only by the Notion sync when both sides changed an item; resolved by the user
          instructions can also end as `failed` (retries used up or retry delay 0; the user is asked once)
 
 Commands:
@@ -12,13 +14,13 @@ Commands:
         [--at HH:MM] [--remind-at "YYYY-MM-DD HH:MM"] [--no-remind]
         [--followup] [--ask Q] [--cron JOB_ID] [--retry-delay MIN] [--retry-max N]
   edit ID [--message T] [--type T] [--remind-at DT] [--cron JOB_ID|none] [--retry-delay MIN] [--retry-max N]
-  set ID done|open|upcoming         (the user's answers; logged as status_set)
+  set ID done|open|upcoming|review|archived  (the user's answers; logged as status_set)
   ask-at ID "YYYY-MM-DD[ HH:MM]"    ask about it once more at that time
   list [--collection C] [--status S]
   tick [--dry-run]                  run every 15 min by cron; prints what is due, marks it sent
   -- instruction lifecycle (BMO calls these around doing the work) --
   start ID                          log that BMO began the instruction
-  done ID [RESULT]                  log success, status done
+  done ID [RESULT] [--review]       log success, status done (or review when the user must check the result)
   fail ID REASON                    log failure and apply the retry policy
   retry ID                          the user asked for another try: re-fire now, resets the retry budget
   -- history --
@@ -42,6 +44,9 @@ nowfull = lambda: datetime.now(TZ).replace(tzinfo=None, microsecond=0)
 now = lambda: nowfull().replace(second=0)
 fmt = lambda d: d.strftime("%Y-%m-%d %H:%M")
 WATCHDOG = timedelta(minutes=30)
+ARCHIVE_AFTER = timedelta(hours=24)  # an unanswered follow-up is archived after this long
+SCHEMA_VERSION = 4
+MAX_DEFERRALS = 2  # `set ID open` this many times archives the item
 
 ITEMS = """
 CREATE TABLE IF NOT EXISTS {name} (
@@ -60,7 +65,7 @@ CREATE TABLE IF NOT EXISTS {name} (
   cron_job_id TEXT,
   retry_delay_min INTEGER NOT NULL DEFAULT 0,
   retry_max INTEGER NOT NULL DEFAULT 2,
-  status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed')),
+  status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict')),
   added TEXT, updated TEXT
 );
 """
@@ -76,7 +81,7 @@ CREATE INDEX IF NOT EXISTS item_events_item ON item_events(item_id, id);
 CREATE INDEX IF NOT EXISTS items_collection ON items(collection, due_date);
 """
 # events: reminder_sent fired started succeeded failed interrupted retry_scheduled followup_sent asked_user
-#         status_set manual_retry cron_owned
+#         status_set manual_retry cron_owned archived
 
 
 def conn():
@@ -86,6 +91,11 @@ def conn():
     c.execute("PRAGMA journal_mode=WAL")
     ver = c.execute("PRAGMA user_version").fetchone()[0]
     has_items = c.execute("SELECT 1 FROM sqlite_master WHERE name='items'").fetchone()
+    if has_items and ver < SCHEMA_VERSION:  # always keep a copy of the pre-migration file
+        old = os.path.join(os.path.dirname(DB), "old")
+        os.makedirs(old, exist_ok=True)
+        dest = sqlite3.connect(os.path.join(old, f"ontrack.pre-v{SCHEMA_VERSION}.bak"))
+        c.backup(dest); dest.close()
     if has_items and ver < 2:  # v1 -> v2
         c.executescript("""
           ALTER TABLE items ADD COLUMN type TEXT NOT NULL DEFAULT 'reminder' CHECK (type IN ('reminder','instruction'));
@@ -104,8 +114,13 @@ def conn():
         c.executescript("BEGIN;" + ITEMS.format(name="items_new") +
                         f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items;"
                         "DROP TABLE items; ALTER TABLE items_new RENAME TO items; COMMIT;")
+    if has_items and ver == 3:  # v3 -> v4: widen the status CHECK (review, archived, conflict)
+        cols = "id,collection,title,detail,type,message,due_date,remind_at,reminded,followup,question,ask_at,cron_job_id,retry_delay_min,retry_max,status,added,updated"
+        c.executescript("BEGIN;" + ITEMS.format(name="items_new") +
+                        f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items;"
+                        "DROP TABLE items; ALTER TABLE items_new RENAME TO items; COMMIT;")
     c.executescript(ITEMS.format(name="items") + EVENTS)
-    c.execute("PRAGMA user_version=3")
+    c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return c
 
 
@@ -163,14 +178,14 @@ def main():
     e.add_argument("--remind-at"); e.add_argument("--cron")
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
     s = sub.add_parser("set")
-    s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming"])
+    s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived"])
     k = sub.add_parser("ask-at")
     k.add_argument("id"); k.add_argument("when")
     l = sub.add_parser("list")
     l.add_argument("--collection"); l.add_argument("--status")
     for name in ("start", "retry"):
         sub.add_parser(name).add_argument("id")
-    d_ = sub.add_parser("done"); d_.add_argument("id"); d_.add_argument("result", nargs="?", default="")
+    d_ = sub.add_parser("done"); d_.add_argument("id"); d_.add_argument("result", nargs="?", default=""); d_.add_argument("--review", action="store_true")
     f_ = sub.add_parser("fail"); f_.add_argument("id"); f_.add_argument("reason")
     g = sub.add_parser("log")
     g.add_argument("id", nargs="?"); g.add_argument("--failed", action="store_true"); g.add_argument("--limit", type=int, default=30)
@@ -208,9 +223,16 @@ def main():
         db.commit(); print(f"edited {args.id}")
     elif args.cmd == "set":
         item(args.id)
-        db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (args.status, today, args.id))
+        status = args.status
+        if status == "open":  # the second deferral archives the item
+            deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail='open'", (args.id,)).fetchone()[0]
+            if deferrals + 1 >= MAX_DEFERRALS:
+                status = "archived"
+        db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (status, today, args.id))
         log(db, args.id, "status_set", args.status)
-        db.commit(); print(f"{args.id} -> {args.status}")
+        if status != args.status:
+            log(db, args.id, "archived", f"deferred {MAX_DEFERRALS} times")
+        db.commit(); print(f"{args.id} -> {status}" + (f" (archived: deferred {MAX_DEFERRALS} times)" if status != args.status else ""))
     elif args.cmd == "ask-at":
         item(args.id)
         db.execute("UPDATE items SET ask_at=?, updated=? WHERE id=?", (dt(args.when), today, args.id))
@@ -219,8 +241,9 @@ def main():
         item(args.id); log(db, args.id, "started"); db.commit(); print(f"{args.id}: started")
     elif args.cmd == "done":
         item(args.id)
-        db.execute("UPDATE items SET status='done', updated=? WHERE id=?", (today, args.id))
-        log(db, args.id, "succeeded", args.result); db.commit(); print(f"{args.id}: done")
+        status = "review" if args.review else "done"
+        db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (status, today, args.id))
+        log(db, args.id, "succeeded", args.result); db.commit(); print(f"{args.id}: {status}")
     elif args.cmd == "fail":
         r = item(args.id); out = apply_failure(db, r, args.reason, "failed"); db.commit(); print(f"{args.id}: {out}")
     elif args.cmd == "retry":
@@ -283,6 +306,14 @@ def main():
             if not dry:
                 db.execute("UPDATE items SET status='asked', ask_at=NULL, updated=? WHERE id=?", (today, r["id"]))
                 log(db, r["id"], "followup_sent")
+        # 3b. a follow-up nobody answered within 24h is archived
+        for r in db.execute("SELECT i.id, i.title, (SELECT MAX(ts) FROM item_events e WHERE e.item_id=i.id AND e.event='followup_sent') AS asked_ts "
+                            "FROM items i WHERE i.status='asked'").fetchall():
+            if r["asked_ts"] and nowfull() - datetime.strptime(r["asked_ts"], "%Y-%m-%d %H:%M:%S") > ARCHIVE_AFTER:
+                out.append(f"ARCHIVED {r['id']}: {r['title']}: no reply within 24h of the follow-up")
+                if not dry:
+                    db.execute("UPDATE items SET status='archived', updated=? WHERE id=?", (today, r["id"]))
+                    log(db, r["id"], "archived", "no reply within 24h of the follow-up")
         # 4. failed instructions: ask the user once
         for r in db.execute("SELECT * FROM items WHERE status='failed' AND ask_at IS NOT NULL AND ask_at<=?", (n_,)).fetchall():
             tries = count_events(db, r["id"], ["failed", "interrupted"])

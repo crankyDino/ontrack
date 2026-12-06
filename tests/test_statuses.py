@@ -1,0 +1,129 @@
+"""Behavior tests for the review/archived/conflict statuses, the v4 migration and the 24h archive rule."""
+import os, sqlite3, sys, unittest
+sys.path.insert(0, os.path.dirname(__file__))
+from test_ontrack import OnTrackCase, cat
+
+
+class MigrationV4Tests(OnTrackCase):
+    def make_v3(self):
+        os.makedirs(os.path.dirname(self.db_path))
+        c = sqlite3.connect(self.db_path)
+        c.executescript("""
+            CREATE TABLE items (id TEXT PRIMARY KEY, collection TEXT NOT NULL, title TEXT NOT NULL,
+              detail TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'reminder' CHECK (type IN ('reminder','instruction')),
+              message TEXT NOT NULL DEFAULT '', due_date TEXT NOT NULL, remind_at TEXT, reminded INTEGER NOT NULL DEFAULT 0,
+              followup INTEGER NOT NULL DEFAULT 0, question TEXT NOT NULL DEFAULT 'Did you get to it?', ask_at TEXT, cron_job_id TEXT,
+              retry_delay_min INTEGER NOT NULL DEFAULT 0, retry_max INTEGER NOT NULL DEFAULT 2,
+              status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed')),
+              added TEXT, updated TEXT);
+            CREATE TABLE item_events (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, ts TEXT NOT NULL,
+              event TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+            INSERT INTO items (id, collection, title, due_date, retry_delay_min, retry_max, status)
+              VALUES ('x', 'fights', 'Old fight', '2027-01-01', 15, 4, 'open');
+            INSERT INTO item_events (item_id, ts, event) VALUES ('x', '2026-12-01 10:00:00', 'status_set');
+            PRAGMA user_version=3;
+        """)
+        c.commit(); c.close()
+
+    def test_v3_migrates_keeping_rows_events_and_settings(self):
+        self.make_v3()
+        self.assertIn("Old fight", self.run_cli("list"))
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 4)
+        self.assertEqual(self.sql("SELECT retry_delay_min, retry_max, status FROM items")[0], (15, 4, "open"))
+        self.assertEqual(self.sql("SELECT count(*) FROM item_events")[0][0], 1)
+
+    def test_migration_takes_a_backup_first(self):
+        self.make_v3()
+        self.run_cli("list")
+        old = os.path.join(os.path.dirname(self.db_path), "old")
+        backups = [f for f in os.listdir(old) if f.startswith("ontrack.pre-v4")]
+        self.assertEqual(len(backups), 1)
+        b = sqlite3.connect(os.path.join(old, backups[0]))
+        self.assertEqual(b.execute("PRAGMA user_version").fetchone()[0], 3)
+        b.close()
+
+    def test_new_database_accepts_all_statuses(self):
+        self.run_cli("add", "misc", "2999-01-01", "X", "--no-remind")
+        iid = self.sql("SELECT id FROM items")[0][0]
+        for s in ("review", "archived", "done", "open", "upcoming"):
+            self.run_cli("set", iid, s)
+            self.assertEqual(self.sql("SELECT status FROM items")[0][0], s)
+        self.sql("UPDATE items SET status='conflict'")  # only the sync sets this; the table must allow it
+
+
+class ReviewTests(OnTrackCase):
+    def test_done_with_review_flag_waits_for_the_user(self):
+        iid = self.add_instruction()
+        self.run_cli("start", iid)
+        self.run_cli("done", iid, "clock offset is 3s", "--review")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "review")
+        self.assertIn("succeeded", self.run_cli("log", iid))
+
+    def test_approving_a_review_marks_it_done(self):
+        iid = self.add_instruction()
+        self.run_cli("done", iid, "x", "--review")
+        self.run_cli("set", iid, "done")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "done")
+
+
+class ArchiveRuleTests(OnTrackCase):
+    def asked_item(self):
+        self.run_cli("add", "fights", cat(days=-2).strftime("%Y-%m-%d"), "Fight", "--followup", "--no-remind")
+        self.assertIn("FOLLOWUP", self.run_cli("tick"))
+        return self.sql("SELECT id FROM items")[0][0]
+
+    def set_followup_age(self, hours):
+        ts = cat(-hours * 60).strftime("%Y-%m-%d %H:%M:%S")
+        self.sql("UPDATE item_events SET ts=? WHERE event='followup_sent'", ts)
+
+    def test_unanswered_followup_is_archived_after_24h(self):
+        iid = self.asked_item()
+        self.set_followup_age(25)
+        out = self.run_cli("tick")
+        self.assertIn("ARCHIVED", out)
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "archived")
+        self.assertIn("archived", self.run_cli("log", iid))
+
+    def test_followup_within_24h_is_left_alone(self):
+        self.asked_item()
+        self.set_followup_age(23)
+        self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "asked")
+
+    def test_answered_followup_is_not_archived(self):
+        iid = self.asked_item()
+        self.run_cli("set", iid, "open")
+        self.set_followup_age(48)
+        self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
+
+
+class DeferralTests(OnTrackCase):
+    def item(self):
+        self.run_cli("add", "fights", "2999-01-01", "Fight", "--no-remind")
+        return self.sql("SELECT id FROM items")[0][0]
+
+    def test_first_deferral_parks_the_item(self):
+        iid = self.item()
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
+
+    def test_second_deferral_archives_it(self):
+        iid = self.item()
+        self.run_cli("set", iid, "open")
+        self.run_cli("set", iid, "upcoming")
+        out = self.run_cli("set", iid, "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "archived")
+        self.assertIn("archived", out)
+        self.assertIn("archived", self.run_cli("log", iid))
+
+    def test_other_statuses_do_not_count_as_deferrals(self):
+        iid = self.item()
+        for s in ("done", "upcoming", "review", "upcoming"):
+            self.run_cli("set", iid, s)
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
+
+
+if __name__ == "__main__":
+    unittest.main()

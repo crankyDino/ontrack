@@ -19,7 +19,15 @@ Table `items`, one row per thing:
 - `followup`, `question`, `ask_at`: whether to ask once after the due date, what to ask, and an optional extra time to ask again.
 - `cron_job_id`: set when a precision cron job also covers the item. The tick then skips sending it.
 - `retry_delay_min`, `retry_max`: retry settings for instructions. A delay of 0 means ask the user.
-- `status`: `upcoming`, `asked`, `done`, `open` (not done yet) or `failed`.
+- `status`:
+  - `upcoming`: nothing has happened yet.
+  - `asked`: the one follow-up was sent and the user has not answered.
+  - `open`: the user said not yet. Parked, but still intended.
+  - `review`: BMO finished its part and the user still has to check the result. `set ID done` approves it.
+  - `done`: finished and needs no more looking at.
+  - `failed`: an instruction failed and its retries ran out. Only instructions get this.
+  - `archived`: no plan to act on it. Set by the user, by the tick when a follow-up gets no reply within 24 hours, or when the user defers the item (`set ID open`) a second time.
+  - `conflict`: set by the Notion sync when both sides changed the item. The user resolves it.
 
 Table `item_events`, one row per thing that happens to an item: `reminder_sent`, `fired`, `started`, `succeeded`, `failed`, `interrupted`, `retry_scheduled`, `followup_sent`, `asked_user`, `status_set`, `manual_retry`, `cron_owned`.
 
@@ -33,6 +41,7 @@ Each run does four things in order:
 2. **Due items.** Anything with `remind_at` in the past that has not been sent is printed and marked sent. Overdue items are sent with `(sent late)`. A plain reminder with no follow-up becomes `done`.
 3. **Follow-ups.** Items with `followup` set are asked about once at 18:00 the day after `due_date`.
 4. **Failed instructions.** Each is reported once, so BMO can ask the user whether to retry.
+5. **Archiving.** An item still `asked` 24 hours after its follow-up is archived and reported once.
 
 If nothing is due, it prints `{"wakeAgent": false}`.
 
