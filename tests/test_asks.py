@@ -120,10 +120,10 @@ class MigrationV5Tests(OnTrackCase):
         self.sql("ALTER TABLE items DROP COLUMN asks"); self.sql("ALTER TABLE items DROP COLUMN ask_every_h")
         self.sql("PRAGMA user_version=4")
         self.run_cli("list")
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 5)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)
         self.assertEqual(self.sql("SELECT asks, ask_every_h FROM items")[0], (2, 24))
         old = os.path.join(os.path.dirname(self.db_path), "old")
-        self.assertTrue(any(f.startswith("ontrack.pre-v5") for f in os.listdir(old)))
+        self.assertTrue(any(f.startswith("ontrack.pre-v6") for f in os.listdir(old)))
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ class MigrationV4Tests(OnTrackCase):
     def test_v3_migrates_keeping_rows_events_and_settings(self):
         self.make_v3()
         self.assertIn("Old fight", self.run_cli("list"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 5)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)
         self.assertEqual(self.sql("SELECT retry_delay_min, retry_max, status FROM items")[0], (15, 4, "open"))
         self.assertEqual(self.sql("SELECT count(*) FROM item_events")[0][0], 1)
 
@@ -171,3 +171,49 @@ class ConflictCliTests(OnTrackCase):
         iid = self.item()
         self.run_cli("event", iid, "notion_edit_ignored", "instruction items are managed by BMO")
         self.assertIn("notion_edit_ignored", self.run_cli("log", iid))
+
+
+class OtherStatusTests(OnTrackCase):
+    def add(self, *extra):
+        out = self.run_cli("add", "watch-list", "2026-12-06", "Film", "--no-remind", *extra)
+        return out.split()[1]
+
+    def status(self):
+        return self.sql("SELECT status FROM items")[0][0]
+
+    def test_item_can_be_added_as_other(self):
+        self.add("--status", "other")
+        self.assertEqual(self.status(), "other")
+
+    def test_other_items_are_never_asked_or_archived(self):
+        self.run_cli("add", "watch-list", cat(days=-9).strftime("%Y-%m-%d"), "Film", "--status", "other", "--followup")
+        self.sql("UPDATE items SET remind_at='2000-01-01 09:00'")
+        self.assertEqual(self.run_cli("tick"), '{"wakeAgent": false}')
+        self.assertEqual(self.status(), "other")
+
+    def test_other_can_move_to_any_status_and_back(self):
+        iid = self.add("--status", "other")
+        for s in ("done", "other", "upcoming", "other"):
+            self.run_cli("set", iid, s)
+            self.assertEqual(self.status(), s)
+
+    def test_v5_database_migrates_keeping_rows(self):
+        os.makedirs(os.path.dirname(self.db_path))
+        c = sqlite3.connect(self.db_path)
+        c.executescript("""
+            CREATE TABLE items (id TEXT PRIMARY KEY, collection TEXT NOT NULL, title TEXT NOT NULL,
+              detail TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'reminder' CHECK (type IN ('reminder','instruction')),
+              message TEXT NOT NULL DEFAULT '', due_date TEXT NOT NULL, remind_at TEXT, reminded INTEGER NOT NULL DEFAULT 0,
+              followup INTEGER NOT NULL DEFAULT 0, question TEXT NOT NULL DEFAULT 'Did you get to it?', ask_at TEXT, cron_job_id TEXT,
+              retry_delay_min INTEGER NOT NULL DEFAULT 0, retry_max INTEGER NOT NULL DEFAULT 2,
+              asks INTEGER NOT NULL DEFAULT 2, ask_every_h INTEGER NOT NULL DEFAULT 24,
+              status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict')),
+              added TEXT, updated TEXT);
+            INSERT INTO items (id, collection, title, due_date, asks, ask_every_h, retry_max, status)
+              VALUES ('x', 'fights', 'Old', '2027-01-01', 3, 12, 5, 'review');
+            PRAGMA user_version=5;
+        """)
+        c.commit(); c.close()
+        self.run_cli("set", "x", "other")
+        self.assertEqual(self.sql("SELECT asks, ask_every_h, retry_max, status FROM items")[0], (3, 12, 5, "other"))
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)

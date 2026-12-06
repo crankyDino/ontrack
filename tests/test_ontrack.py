@@ -174,7 +174,7 @@ class MigrationTests(OnTrackCase):
         """)
         c.commit(); c.close()
         self.assertIn("Old fight", self.run_cli("list"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 5)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)
         self.assertEqual(self.sql("SELECT retry_max FROM items")[0][0], 2)
 
 

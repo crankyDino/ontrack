@@ -8,7 +8,7 @@ Config comes from the environment, never from the repo:
   HERMES_HOME, ONTRACK_TZ  as for ontrack.py
 
 Items are matched by the "OnTrack ID" property. Each run pulls the board, then pushes.
-- Notion status edit, OnTrack unchanged: applied through the OnTrack CLI (`set --via notion`).
+- Notion status edit, OnTrack unchanged (not started, parked, review, done, archived, other): applied through the OnTrack CLI (`set --via notion`).
 - OnTrack change, Notion unchanged: pushed.
 - Both changed to different values: the item becomes `conflict`. Two pages appear, "[ours: X]" and
   "[notion: Y]". Delete the one to discard, or run `ontrack.py resolve ID ours|theirs`.
@@ -20,10 +20,10 @@ Prints one summary line. Exit 0 ok, 1 on API errors.
 """
 import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
 
-ACCEPT_FROM_NOTION = {"not started": "upcoming", "parked": "open", "review": "review", "done": "done", "archived": "archived"}
+ACCEPT_FROM_NOTION = {"not started": "upcoming", "parked": "open", "review": "review", "done": "done", "archived": "archived", "other": "other"}
 THEIRS = "#notion"
 STATUS = {"upcoming": "not started", "asked": "in-progress", "open": "parked", "review": "review",
-          "failed": "failed", "archived": "archived", "conflict": "conflict", "done": "done"}
+          "failed": "failed", "archived": "archived", "conflict": "conflict", "done": "done", "other": "other"}
 API = "https://api.notion.com/v1/"
 
 
