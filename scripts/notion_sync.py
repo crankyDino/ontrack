@@ -12,7 +12,8 @@ Prints one summary line. Exit 0 ok, 1 on API errors.
 """
 import hashlib, json, os, sqlite3, sys, urllib.error, urllib.request
 
-STATUS = {"upcoming": "Not started", "asked": "In progress", "open": "parked", "failed": "review", "done": "Done"}
+STATUS = {"upcoming": "not started", "asked": "in-progress", "open": "parked", "review": "review",
+          "failed": "failed", "archived": "archived", "conflict": "conflict", "done": "done"}
 API = "https://api.notion.com/v1/"
 
 

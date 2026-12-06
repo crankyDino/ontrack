@@ -24,7 +24,7 @@ def row(**kw):
 
 class SyncCase(unittest.TestCase):
     def test_status_mapping_covers_every_ontrack_status(self):
-        for s in ("upcoming", "asked", "done", "open", "failed"):
+        for s in ("upcoming", "asked", "done", "open", "failed", "review", "archived", "conflict"):
             self.assertIn(s, ns.STATUS)
 
     def test_new_item_is_created_and_remembered(self):

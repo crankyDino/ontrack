@@ -98,5 +98,32 @@ class ArchiveRuleTests(OnTrackCase):
         self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
 
 
+class DeferralTests(OnTrackCase):
+    def item(self):
+        self.run_cli("add", "fights", "2999-01-01", "Fight", "--no-remind")
+        return self.sql("SELECT id FROM items")[0][0]
+
+    def test_first_deferral_parks_the_item(self):
+        iid = self.item()
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
+
+    def test_second_deferral_archives_it(self):
+        iid = self.item()
+        self.run_cli("set", iid, "open")
+        self.run_cli("set", iid, "upcoming")
+        out = self.run_cli("set", iid, "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "archived")
+        self.assertIn("archived", out)
+        self.assertIn("archived", self.run_cli("log", iid))
+
+    def test_other_statuses_do_not_count_as_deferrals(self):
+        iid = self.item()
+        for s in ("done", "upcoming", "review", "upcoming"):
+            self.run_cli("set", iid, s)
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
+
+
 if __name__ == "__main__":
     unittest.main()

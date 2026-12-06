@@ -26,7 +26,7 @@ Table `items`, one row per thing:
   - `review`: BMO finished its part and the user still has to check the result. `set ID done` approves it.
   - `done`: finished and needs no more looking at.
   - `failed`: an instruction failed and its retries ran out. Only instructions get this.
-  - `archived`: no plan to act on it. Set by the user, or by the tick when a follow-up gets no reply within 24 hours.
+  - `archived`: no plan to act on it. Set by the user, by the tick when a follow-up gets no reply within 24 hours, or when the user defers the item (`set ID open`) a second time.
   - `conflict`: set by the Notion sync when both sides changed the item. The user resolves it.
 
 Table `item_events`, one row per thing that happens to an item: `reminder_sent`, `fired`, `started`, `succeeded`, `failed`, `interrupted`, `retry_scheduled`, `followup_sent`, `asked_user`, `status_set`, `manual_retry`, `cron_owned`.

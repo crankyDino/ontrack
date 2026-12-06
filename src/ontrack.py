@@ -4,7 +4,7 @@ DB: $HERMES_HOME/home/data/ontrack.db (tables: items, item_events). All times us
 
 Types:   reminder    static text, sent to the user as-is
          instruction static text BMO must read and carry out when it comes due
-Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply in 24h)
+Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply in 24h, or deferred twice)
          review   BMO finished and the user still has to check the result (done ID RESULT --review); `set ID done` approves
          conflict set only by the Notion sync when both sides changed an item; resolved by the user
          instructions can also end as `failed` (retries used up or retry delay 0; the user is asked once)
@@ -46,6 +46,7 @@ fmt = lambda d: d.strftime("%Y-%m-%d %H:%M")
 WATCHDOG = timedelta(minutes=30)
 ARCHIVE_AFTER = timedelta(hours=24)  # an unanswered follow-up is archived after this long
 SCHEMA_VERSION = 4
+MAX_DEFERRALS = 2  # `set ID open` this many times archives the item
 
 ITEMS = """
 CREATE TABLE IF NOT EXISTS {name} (
@@ -222,9 +223,16 @@ def main():
         db.commit(); print(f"edited {args.id}")
     elif args.cmd == "set":
         item(args.id)
-        db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (args.status, today, args.id))
+        status = args.status
+        if status == "open":  # the second deferral archives the item
+            deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail='open'", (args.id,)).fetchone()[0]
+            if deferrals + 1 >= MAX_DEFERRALS:
+                status = "archived"
+        db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (status, today, args.id))
         log(db, args.id, "status_set", args.status)
-        db.commit(); print(f"{args.id} -> {args.status}")
+        if status != args.status:
+            log(db, args.id, "archived", f"deferred {MAX_DEFERRALS} times")
+        db.commit(); print(f"{args.id} -> {status}" + (f" (archived: deferred {MAX_DEFERRALS} times)" if status != args.status else ""))
     elif args.cmd == "ask-at":
         item(args.id)
         db.execute("UPDATE items SET ask_at=?, updated=? WHERE id=?", (dt(args.when), today, args.id))
