@@ -38,6 +38,16 @@ python3 -I -c "import sqlite3; s=sqlite3.connect('$HERMES_HOME/home/data/ontrack
 - **Local:** a pre-commit hook runs `pii_scan.py --staged` with `PII_TERMS_FILE` pointing at a private terms file. Install it with `scripts/install-hooks.sh <terms-file>`.
 - A hit prints the file and line, never the term.
 
+## Notion sync
+
+`scripts/notion_sync.py` keeps a Notion database in step with OnTrack. It needs `NOTION_TOKEN_FILE`, `NOTION_DB_ID`, `HERMES_HOME` and `ONTRACK_TZ` in the environment, and keeps its state in a JSON file next to the token.
+
+- **Status only:** the Status column is the one thing you can edit in Notion. Everything else flows from OnTrack and is overwritten.
+- **Accepted from Notion:** `not started`, `parked`, `review`, `done`, `archived`. They are applied through the CLI, so the event log records `via notion`.
+- **Ignored from Notion:** `in-progress`, `failed` and `conflict` are system-owned. Instruction items are managed by BMO. These edits are logged as `notion_edit_ignored` and overwritten.
+- **Conflict:** if you and OnTrack both changed an item to different statuses, it becomes `conflict` and Notion shows two pages, `[ours: X]` and `[notion: Y]`. Delete the one to discard, or run `ontrack.py resolve ID ours|theirs`. The next sync cleans up.
+- **Cron:** with `NOTION_CRON=1` the script prints `{"wakeAgent": false}` unless there is something to tell the user.
+
 ## Troubleshooting
 
 - **Reminder did not arrive:** run `tick --dry-run` to see whether it is due, then `log ID` to see what happened. Check that the Hermes gateway service is running, because it also runs the cron scheduler.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-way sync: OnTrack items -> a Notion database. OnTrack stays the source of truth.
+"""Two-way sync between OnTrack and a Notion database. Only the Status column is editable from Notion.
 
 Config comes from the environment, never from the repo:
   NOTION_TOKEN_FILE   file holding the integration token
@@ -7,11 +7,19 @@ Config comes from the environment, never from the repo:
   NOTION_STATE_FILE   JSON file remembering what was pushed (default: next to the token file)
   HERMES_HOME, ONTRACK_TZ  as for ontrack.py
 
-Items are matched by the "OnTrack ID" property. Only new or changed items are sent.
+Items are matched by the "OnTrack ID" property. Each run pulls the board, then pushes.
+- Notion status edit, OnTrack unchanged: applied through the OnTrack CLI (`set --via notion`).
+- OnTrack change, Notion unchanged: pushed.
+- Both changed to different values: the item becomes `conflict`. Two pages appear, "[ours: X]" and
+  "[notion: Y]". Delete the one to discard, or run `ontrack.py resolve ID ours|theirs`.
+- Instructions are managed by BMO: Notion edits to them are ignored and overwritten.
+- Statuses the system owns (in-progress, failed, conflict) are ignored when set by hand in Notion.
 Prints one summary line. Exit 0 ok, 1 on API errors.
 """
-import hashlib, json, os, sqlite3, sys, urllib.error, urllib.request
+import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
 
+ACCEPT_FROM_NOTION = {"not started": "upcoming", "parked": "open", "review": "review", "done": "done", "archived": "archived"}
+THEIRS = "#notion"
 STATUS = {"upcoming": "not started", "asked": "in-progress", "open": "parked", "review": "review",
           "failed": "failed", "archived": "archived", "conflict": "conflict", "done": "done"}
 API = "https://api.notion.com/v1/"
@@ -36,15 +44,15 @@ def text(s):
     return [{"type": "text", "text": {"content": s[:2000]}}] if s else []
 
 
-def properties(row, tz):
+def properties(row, tz, status=None, name=None, oid=None):
     p = {
-        "Name": {"title": text(row["title"])},
+        "Name": {"title": text(name or row["title"])},
         "Collection": {"select": {"name": row["collection"]}},
         "Type": {"select": {"name": row["type"]}},
-        "Status": {"status": {"name": STATUS[row["status"]]}},
+        "Status": {"status": {"name": status or STATUS[row["status"]]}},
         "Due": {"date": {"start": row["due_date"]}},
         "Summary": {"rich_text": text(row["detail"])},
-        "OnTrack ID": {"rich_text": text(row["id"])},
+        "OnTrack ID": {"rich_text": text(oid or row["id"])},
         "Remind at": {"date": None},
     }
     if row["remind_at"]:
@@ -56,7 +64,8 @@ def digest(props):
     return hashlib.sha256(json.dumps(props, sort_keys=True).encode()).hexdigest()
 
 
-def existing_pages(api, db_id):
+def fetch_pages(api, db_id):
+    """{OnTrack ID: {"page_id", "status"}} for every live page."""
     pages, cur = {}, None
     while True:
         d = api.call("POST", f"databases/{db_id}/query", {"page_size": 100, **({"start_cursor": cur} if cur else {})})
@@ -65,33 +74,146 @@ def existing_pages(api, db_id):
                 continue
             rt = r["properties"].get("OnTrack ID", {}).get("rich_text") or []
             if rt:
-                pages[rt[0]["plain_text"]] = r["id"]
+                st = (r["properties"].get("Status", {}).get("status") or {}).get("name")
+                pages[rt[0]["plain_text"]] = {"page_id": r["id"], "status": st}
         if not d.get("has_more"):
             return pages
         cur = d["next_cursor"]
 
 
-def sync(api, db_id, rows, tz, state):
-    """Returns (created, updated, unchanged, new_state)."""
-    pages = None
-    created = updated = unchanged = 0
+def sync(api, db_id, rows, tz, state, ops):
+    """Pull, reconcile, push. Returns (counts, new_state). `ops` is the OnTrack side (see CliOps)."""
+    pages = fetch_pages(api, db_id)
+    n = dict(created=0, updated=0, unchanged=0, applied=0, ignored=0, conflicts=0, resolved=0)
     new_state = {}
-    for row in rows:
-        props = properties(row, tz)
-        h = digest(props)
-        new_state[row["id"]] = h
-        if state.get(row["id"]) == h:
-            unchanged += 1
-            continue
-        if pages is None:
-            pages = existing_pages(api, db_id)
-        if row["id"] in pages:
-            api.call("PATCH", f"pages/{pages[row['id']]}", {"properties": props})
-            updated += 1
+    ids = {r["id"] for r in rows}
+
+    def push(row, page, status=None):
+        props = properties(row, tz, status)
+        if page:
+            api.call("PATCH", f"pages/{page['page_id']}", {"properties": props})
+            n["updated"] += 1
         else:
             api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": props})
-            created += 1
-    return created, updated, unchanged, new_state
+            n["created"] += 1
+        new_state[row["id"]] = {"digest": digest(props), "status": props["Status"]["status"]["name"]}
+
+    for row in rows:
+        iid, page, theirs = row["id"], pages.get(row["id"]), pages.get(row["id"] + THEIRS)
+        L = STATUS[row["status"]]
+        b = state.get(iid)
+        if isinstance(b, str):  # older state format: assume Notion matched OnTrack when it was written
+            b = {"digest": b, "status": L}
+
+        if row["status"] == "conflict":
+            if not (b or {}).get("conflict"):  # open the two-page conflict view
+                ours, their = ops.conflict_sides(iid)
+                ours_p = properties(row, tz, "conflict", f"[ours: {ours}] {row['title']}")
+                their_p = properties(row, tz, "conflict", f"[notion: {their}] {row['title']}", iid + THEIRS)
+                if page:
+                    api.call("PATCH", f"pages/{page['page_id']}", {"properties": ours_p})
+                else:
+                    api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": ours_p})
+                if not theirs:
+                    api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": their_p})
+                new_state[iid] = {"digest": "", "status": "conflict", "conflict": True}
+                n["conflicts"] += 1
+            else:
+                keep = "ours" if (not page and not theirs) else "theirs" if (not page) else "ours" if (not theirs) else None
+                new_state[iid] = b
+                if keep:
+                    row = {**row, "status": ops.resolve(iid, keep)}
+                    if theirs:
+                        api.call("PATCH", f"pages/{theirs['page_id']}", {"archived": True})
+                    push(row, page)
+                    n["resolved"] += 1
+            continue
+
+        if theirs:  # leftover conflict page after a resolve done outside Notion
+            api.call("PATCH", f"pages/{theirs['page_id']}", {"archived": True})
+
+        props = properties(row, tz)
+        h = digest(props)
+        if not page:
+            push(row, None)
+            continue
+        R = page["status"]
+        remote_changed = b is not None and R != b["status"]
+        local_changed = b is not None and L != b["status"]
+        if not remote_changed:
+            if b is None or b["digest"] != h or R != L:
+                push(row, page)
+            else:
+                new_state[iid] = b
+                n["unchanged"] += 1
+            continue
+        target = ACCEPT_FROM_NOTION.get(R)
+        if R == L:  # both moved to the same place
+            new_state[iid] = {"digest": h, "status": L}
+            n["unchanged"] += 1
+        elif row["type"] == "instruction" or target is None:
+            ops.note_ignored(iid, f"notion status {b['status']} -> {R} ignored")
+            n["ignored"] += 1
+            push(row, page)
+        elif not local_changed:
+            new_local = ops.apply(iid, target)
+            n["applied"] += 1
+            row = {**row, "status": new_local}
+            push(row, page)
+        else:  # both changed, to different places
+            ours_s, their_s = row["status"], target
+            ops.mark_conflict(iid, ours_s, their_s)
+            row = {**row, "status": "conflict"}
+            ours_p = properties(row, tz, "conflict", f"[ours: {ours_s}] {row['title']}")
+            their_p = properties(row, tz, "conflict", f"[notion: {their_s}] {row['title']}", iid + THEIRS)
+            api.call("PATCH", f"pages/{page['page_id']}", {"properties": ours_p})
+            api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": their_p})
+            new_state[iid] = {"digest": "", "status": "conflict", "conflict": True}
+            n["conflicts"] += 1
+    return n, new_state
+
+
+class CliOps:
+    """The OnTrack side: every change goes through the OnTrack CLI so the event log stays honest."""
+
+    def __init__(self, cli, db_path, env):
+        self.cli, self.db_path, self.env = cli, db_path, env
+
+    def run(self, *args):
+        r = subprocess.run([sys.executable, "-I", self.cli, *args], capture_output=True, text=True, env=self.env)
+        if r.returncode:
+            raise RuntimeError(f"ontrack {' '.join(args[:2])} failed: {r.stderr.strip()[:200]}")
+        return r.stdout
+
+    def status(self, iid):
+        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            return c.execute("select status from items where id=?", (iid,)).fetchone()[0]
+        finally:
+            c.close()
+
+    def apply(self, iid, status):
+        self.run("set", iid, status, "--via", "notion")
+        return self.status(iid)
+
+    def mark_conflict(self, iid, ours, theirs):
+        self.run("conflict", iid, ours, theirs)
+
+    def conflict_sides(self, iid):
+        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            row = c.execute("select detail from item_events where item_id=? and event='conflict' order by id desc limit 1", (iid,)).fetchone()
+        finally:
+            c.close()
+        sides = dict(kv.split("=", 1) for kv in (row[0] if row else "").split())
+        return sides.get("ours", "?"), sides.get("theirs", "?")
+
+    def resolve(self, iid, keep):
+        self.run("resolve", iid, keep, "--via", "notion")
+        return self.status(iid)
+
+    def note_ignored(self, iid, detail):
+        self.run("event", iid, "notion_edit_ignored", detail)
 
 
 def main():
@@ -103,19 +225,28 @@ def main():
     except (OSError, ValueError):
         state = {}
     home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    db = sqlite3.connect(f"file:{home}/home/data/ontrack.db?mode=ro", uri=True)
-    db.row_factory = sqlite3.Row
-    rows = [dict(r) for r in db.execute("select * from items order by due_date, id")]
-    new_state = dict(state)
+    db_path = f"{home}/home/data/ontrack.db"
+    cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "ontrack.py")
+    ops = CliOps(cli, db_path, {**os.environ, "HERMES_HOME": home})
     try:
-        c, u, n, ns = sync(Notion(token), os.environ["NOTION_DB_ID"], rows, os.environ.get("ONTRACK_TZ", "UTC"), state)
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute("select * from items order by due_date, id")]
+        db.close()
+        n, new_state = sync(Notion(token), os.environ["NOTION_DB_ID"], rows, os.environ.get("ONTRACK_TZ", "UTC"), state, ops)
     except RuntimeError as e:
         print(f"notion sync failed: {e}", file=sys.stderr)
         return 1
     with open(state_file, "w") as f:
-        json.dump(ns, f)
+        json.dump(new_state, f)
     os.chmod(state_file, 0o600)
-    print(f"notion sync: {c} created, {u} updated, {n} unchanged")
+    attention = n["conflicts"] or n["ignored"] or n["applied"] or n["resolved"]
+    if os.environ.get("NOTION_CRON"):  # silent unless the agent should tell the user something
+        print(f"NOTION SYNC: {n['applied']} edit(s) applied, {n['conflicts']} conflict(s), {n['resolved']} resolved, "
+              f"{n['ignored']} ignored. Tell the user briefly; for conflicts say which items and how to resolve."
+              if attention else '{"wakeAgent": false}')
+    else:
+        print("notion sync: " + ", ".join(f"{v} {k}" for k, v in n.items() if v))
     return 0
 
 
