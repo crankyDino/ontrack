@@ -76,4 +76,5 @@ One Notion database mirrors the items, matched by an `OnTrack ID` property. Each
 - **Both changed to different statuses:** the item becomes `conflict` and Notion shows `[ours: X]` and `[notion: Y]`. The user deletes one page or runs `resolve ID ours|theirs`.
 - **Ignored:** drags to `in-progress`, `failed` or `conflict`, and any edit to an instruction. They are logged and overwritten.
 - **Adoption:** a card with no `OnTrack ID` becomes an item and gets its ID written back.
+- **Safety:** the sync and the tick share one lock file and run at pinned minutes. Edits are applied with `set --expect`, so a status that changed since the sync read it becomes a conflict. State is saved after every item.
 - **Board names:** `upcoming` is `not started`, `asked` is `in-progress`, `open` is `parked`. The rest keep their names.

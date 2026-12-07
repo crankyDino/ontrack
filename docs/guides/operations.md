@@ -7,7 +7,7 @@ All commands assume `export HERMES_HOME=<your Hermes home>` and `export ONTRACK_
 - Code: `~/source/ontrack`. The live scripts `$HERMES_HOME/scripts/ontrack.py` and `$HERMES_HOME/scripts/ontrack-tick.sh` are thin wrapper files that call into this repo, so the checked-out branch is what runs. They are real files because the Hermes cron scheduler rejects symlinks that point outside the scripts directory.
 - Database: `$HERMES_HOME/home/data/ontrack.db`.
 - Backups of older schema versions: `$HERMES_HOME/home/data/old/`.
-- Cron jobs: `OnTrack tick (every 15 min)` and `OnTrack Notion sync (every 15 min)`, five minutes apart. Check them with the Hermes cron list. The sync has its own wrapper in the scripts directory that holds the personal settings.
+- Cron jobs: `OnTrack tick (every 15 min)` at :01, :16, :31 and :46, and `OnTrack Notion sync (every 15 min)` at :05, :20, :35 and :50. Both schedules are pinned to those minutes. Check them with the Hermes cron list. The sync has its own wrapper in the scripts directory that holds the personal settings.
 
 ## Everyday commands
 
@@ -51,6 +51,9 @@ python3 -I -c "import sqlite3; s=sqlite3.connect('$HERMES_HOME/home/data/ontrack
 - **Ignored from Notion:** `in-progress`, `failed` and `conflict` are system-owned. Instruction items are managed by BMO. These edits are logged as `notion_edit_ignored` and overwritten.
 - **Conflict:** if you and OnTrack both changed an item to different statuses, it becomes `conflict` and Notion shows two pages, `[ours: X]` and `[notion: Y]`. Delete the one to discard, or run `ontrack.py resolve ID ours|theirs`. The next sync cleans up.
 - **New cards:** a card created in Notion with no OnTrack ID is adopted. OnTrack creates the item (collection `notion` unless set, due today unless set, a reminder only if `Remind at` is set) and writes the ID back. From then on OnTrack tracks it.
+- **No overlap:** the tick and the sync take the same lock file, `$HERMES_HOME/home/data/ontrack.lock`. The second one waits up to 60 seconds (`ONTRACK_LOCK_WAIT`). A sync that cannot get the lock skips the round and tries again 15 minutes later. A tick that cannot get it exits with an error, which shows as a failed run.
+- **Stale reads:** a Notion edit is applied with `set --expect <status>`. If OnTrack changed in the meantime, nothing is overwritten and the item becomes a `conflict` instead.
+- **Crashes:** the sync saves its state after every item and records an edit as consumed before pushing, so a crash cannot apply the same edit twice.
 - **Cron:** with `NOTION_CRON=1` the script prints `{"wakeAgent": false}` unless there is something to tell the user.
 
 ## Troubleshooting

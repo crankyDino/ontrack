@@ -15,6 +15,7 @@ The user wanted a dashboard they can read on a phone and move items around on. O
 - Detect conflicts by comparing values against the last pushed state, not timestamps. A divergent edit freezes the item as `conflict` for the user to settle.
 - Instructions stay out of reach of the board. BMO manages them, and the user changes them by telling BMO.
 - A card made in Notion is adopted into OnTrack and tracked from there.
+- The tick and the sync run at pinned minutes and share a lock file, so they never overlap. A Notion edit is applied only if OnTrack's status is still what the sync read (`set --expect`); otherwise the item becomes a conflict. The sync saves its state after every item and marks an edit consumed before pushing, so a crash cannot apply it twice.
 
 ## Consequences
 

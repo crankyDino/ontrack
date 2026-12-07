@@ -15,7 +15,7 @@ Commands:
         [--at HH:MM] [--remind-at "YYYY-MM-DD HH:MM"] [--no-remind]
         [--status other] [--followup] [--ask Q] [--cron JOB_ID] [--retry-delay MIN] [--retry-max N]
   edit ID [--message T] [--type T] [--remind-at DT] [--cron JOB_ID|none] [--retry-delay MIN] [--retry-max N]
-  set ID done|open|upcoming|review|archived|other [--via notion]  (the user's answers; logged as status_set)
+  set ID done|open|upcoming|review|archived|other [--via notion] [--expect STATUS]  (the user's answers; logged as status_set)
   conflict ID OURS THEIRS           freeze an item both sides changed (the Notion sync calls this)
   resolve ID ours|theirs [--via X]  settle a conflict by keeping one side
   ask-at ID "YYYY-MM-DD[ HH:MM]"    ask about it once more at that time
@@ -208,7 +208,7 @@ def main():
     e.add_argument("--asks", type=int); e.add_argument("--ask-every", type=int)
     s = sub.add_parser("set")
     s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived", "other"])
-    s.add_argument("--via", default="")
+    s.add_argument("--via", default=""); s.add_argument("--expect", help="only change the item if its status is still this (exit 3 otherwise)")
     cf = sub.add_parser("conflict"); cf.add_argument("id"); cf.add_argument("ours"); cf.add_argument("theirs")
     rs = sub.add_parser("resolve"); rs.add_argument("id"); rs.add_argument("keep", choices=["ours", "theirs"]); rs.add_argument("--via", default="")
     ev = sub.add_parser("event"); ev.add_argument("id"); ev.add_argument("name", choices=["notion_edit_ignored"]); ev.add_argument("detail", nargs="?", default="")
@@ -266,7 +266,10 @@ def main():
         db.execute(f"UPDATE items SET {', '.join(sets)} WHERE id=?", par + [args.id])
         db.commit(); print(f"edited {args.id}")
     elif args.cmd == "set":
-        item(args.id)
+        cur = item(args.id)
+        if args.expect and cur["status"] != args.expect:
+            print(f"{args.id}: status is {cur['status']}, not {args.expect}; left unchanged", file=sys.stderr)
+            sys.exit(3)
         status = args.status
         if status == "open":  # the second deferral archives the item
             deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail LIKE 'open%'", (args.id,)).fetchone()[0]
