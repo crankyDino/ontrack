@@ -18,13 +18,61 @@ Items are matched by the "OnTrack ID" property. Each run pulls the board, then p
 - Statuses the system owns (in-progress, failed, conflict) are ignored when set by hand in Notion.
 Prints one summary line. Exit 0 ok, 1 on API errors.
 """
-import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
+import fcntl, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 ACCEPT_FROM_NOTION = {"not started": "upcoming", "parked": "open", "review": "review", "done": "done", "archived": "archived", "other": "other"}
 THEIRS = "#notion"
 STATUS = {"upcoming": "not started", "asked": "in-progress", "open": "parked", "review": "review",
           "failed": "failed", "archived": "archived", "conflict": "conflict", "done": "done", "other": "other"}
 API = "https://api.notion.com/v1/"
+
+
+class Stale(RuntimeError):
+    """OnTrack's status changed between the sync reading it and applying a Notion edit."""
+
+
+class Persist(dict):
+    """The new state. Every assignment is saved at once, so a crash loses at most the item in flight."""
+    def __init__(self, old, save):
+        super().__init__()
+        self.old, self.save = old, save
+
+    def __setitem__(self, k, v):
+        super().__setitem__(k, v)
+        if self.save:
+            self.save({**self.old, **self})
+
+
+def write_state(path, state):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".state-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+class Lock:
+    """Exclusive lock shared with tick.sh, so the two jobs never run at the same time."""
+    def __init__(self, path, wait=60):
+        self.path, self.wait, self.f = path, wait, None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "w")
+        end = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() >= end:
+                    self.f.close()
+                    raise TimeoutError(f"another OnTrack job held {self.path} for {self.wait}s")
+                time.sleep(0.2)
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
 
 
 class Notion:
@@ -94,7 +142,7 @@ def fetch_pages(api, db_id):
         cur = d["next_cursor"]
 
 
-def sync(api, db_id, rows, tz, state, ops):
+def sync(api, db_id, rows, tz, state, ops, save=None):
     """Pull, reconcile, push. Returns (counts, new_state). `ops` is the OnTrack side (see CliOps)."""
     pages, unlinked = fetch_pages(api, db_id)
     n = dict(created=0, updated=0, unchanged=0, applied=0, ignored=0, conflicts=0, resolved=0, adopted=0)
@@ -104,8 +152,7 @@ def sync(api, db_id, rows, tz, state, ops):
         rows.append(row)
         pages[row["id"]] = {"page_id": u["page_id"], "status": u["status"]}
         n["adopted"] += 1
-    new_state = {}
-    ids = {r["id"] for r in rows}
+    new_state = Persist(state, save)
 
     def push(row, page, status=None):
         props = properties(row, tz, status)
@@ -116,6 +163,17 @@ def sync(api, db_id, rows, tz, state, ops):
             api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": props})
             n["created"] += 1
         new_state[row["id"]] = {"digest": digest(props), "status": props["Status"]["status"]["name"]}
+
+    def open_conflict(row, page, ours_s, their_s):
+        iid = row["id"]
+        ops.mark_conflict(iid, ours_s, their_s)
+        row = {**row, "status": "conflict"}
+        ours_p = properties(row, tz, "conflict", f"[ours: {ours_s}] {row['title']}")
+        their_p = properties(row, tz, "conflict", f"[notion: {their_s}] {row['title']}", iid + THEIRS)
+        api.call("PATCH", f"pages/{page['page_id']}", {"properties": ours_p})
+        api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": their_p})
+        new_state[iid] = {"digest": "", "status": "conflict", "conflict": True}
+        n["conflicts"] += 1
 
     for row in rows:
         iid, page, theirs = row["id"], pages.get(row["id"]), pages.get(row["id"] + THEIRS)
@@ -172,23 +230,21 @@ def sync(api, db_id, rows, tz, state, ops):
             n["unchanged"] += 1
         elif row["type"] == "instruction" or target is None:
             ops.note_ignored(iid, f"notion status {b['status']} -> {R} ignored")
+            new_state[iid] = {"digest": "", "status": R}  # the edit is consumed; a crash before the push must not log it twice
             n["ignored"] += 1
             push(row, page)
         elif not local_changed:
-            new_local = ops.apply(iid, target)
+            try:
+                new_local = ops.apply(iid, target, expect=row["status"])
+            except Stale:  # OnTrack moved since we read it: that is a conflict, not a safe overwrite
+                open_conflict(row, page, ops.current(iid), target)
+                continue
+            new_state[iid] = {"digest": "", "status": R}  # the edit is consumed; a crash before the push must not apply it twice
             n["applied"] += 1
             row = {**row, "status": new_local}
             push(row, page)
         else:  # both changed, to different places
-            ours_s, their_s = row["status"], target
-            ops.mark_conflict(iid, ours_s, their_s)
-            row = {**row, "status": "conflict"}
-            ours_p = properties(row, tz, "conflict", f"[ours: {ours_s}] {row['title']}")
-            their_p = properties(row, tz, "conflict", f"[notion: {their_s}] {row['title']}", iid + THEIRS)
-            api.call("PATCH", f"pages/{page['page_id']}", {"properties": ours_p})
-            api.call("POST", "pages", {"parent": {"database_id": db_id}, "properties": their_p})
-            new_state[iid] = {"digest": "", "status": "conflict", "conflict": True}
-            n["conflicts"] += 1
+            open_conflict(row, page, row["status"], target)
     return n, new_state
 
 
@@ -211,8 +267,16 @@ class CliOps:
         finally:
             c.close()
 
-    def apply(self, iid, status):
-        self.run("set", iid, status, "--via", "notion")
+    def apply(self, iid, status, expect=None):
+        try:
+            self.run("set", iid, status, "--via", "notion", *(["--expect", expect] if expect else []))
+        except RuntimeError as e:
+            if "left unchanged" in str(e):
+                raise Stale(str(e)) from None
+            raise
+        return self.status(iid)
+
+    def current(self, iid):
         return self.status(iid)
 
     def mark_conflict(self, iid, ours, theirs):
@@ -280,19 +344,22 @@ def main():
     cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "ontrack.py")
     ops = CliOps(cli, db_path, {**os.environ, "HERMES_HOME": home})
     try:
-        if not os.path.exists(db_path):
-            ops.run("list")  # first run: let OnTrack create its database
-        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        db.row_factory = sqlite3.Row
-        rows = [dict(r) for r in db.execute("select * from items order by due_date, id")]
-        db.close()
-        n, new_state = sync(Notion(token), os.environ["NOTION_DB_ID"], rows, os.environ.get("ONTRACK_TZ", "UTC"), state, ops)
+        with Lock(os.path.join(os.path.dirname(db_path), "ontrack.lock"), int(os.environ.get("ONTRACK_LOCK_WAIT", "60"))):
+            if not os.path.exists(db_path):
+                ops.run("list")  # first run: let OnTrack create its database
+            db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            db.row_factory = sqlite3.Row
+            rows = [dict(r) for r in db.execute("select * from items order by due_date, id")]
+            db.close()
+            n, new_state = sync(Notion(token), os.environ["NOTION_DB_ID"], rows, os.environ.get("ONTRACK_TZ", "UTC"), state, ops,
+                                save=lambda st: write_state(state_file, st))
+    except TimeoutError as e:  # the other job is still running; skip this round quietly
+        print('{"wakeAgent": false}' if os.environ.get("NOTION_CRON") else f"notion sync skipped: {e}")
+        return 0
     except RuntimeError as e:
         print(f"notion sync failed: {e}", file=sys.stderr)
         return 1
-    with open(state_file, "w") as f:
-        json.dump(new_state, f)
-    os.chmod(state_file, 0o600)
+    write_state(state_file, dict(new_state))
     attention = n["conflicts"] or n["ignored"] or n["applied"] or n["resolved"] or n["adopted"]
     if os.environ.get("NOTION_CRON"):  # silent unless the agent should tell the user something
         print(f"NOTION SYNC: {n['adopted']} new card(s) adopted into OnTrack, {n['applied']} edit(s) applied, {n['conflicts']} conflict(s), {n['resolved']} resolved, "

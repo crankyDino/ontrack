@@ -63,8 +63,13 @@ class FakeOps:
     def added_ids(self):
         return {f"new{i + 1}" for i in range(len(self.added))}
 
-    def apply(self, iid, status):
+    def apply(self, iid, status, expect=None):
+        if expect is not None and self.items[iid] != expect:
+            raise ns.Stale(f"{iid}: status is {self.items[iid]}, not {expect}")
         self.log.append(("set", iid, status)); self.items[iid] = status; return status
+
+    def current(self, iid):
+        return self.items[iid]
 
     def mark_conflict(self, iid, ours, theirs):
         self.log.append(("conflict", iid, ours, theirs)); self.sides[iid] = (ours, theirs); self.items[iid] = "conflict"
@@ -86,11 +91,14 @@ def row(iid="a", status="upcoming", type="reminder"):
 class Harness:
     def __init__(self, status="upcoming", type="reminder"):
         self.api, self.state, self.items = FakeNotion(), {}, {"a": status}
-        self.ops, self.type = FakeOps(self.items), type
+        self.ops, self.type, self.saved = FakeOps(self.items), type, []
 
-    def run(self):
-        rows = [row(i, st, self.type if i == "a" else "reminder") for i, st in self.items.items() if i not in self.ops.added_ids()]
-        n, self.state = ns.sync(self.api, "db", rows, "UTC", self.state, self.ops)
+    def rows(self):
+        return [row(i, st, self.type if i == "a" else "reminder") for i, st in self.items.items() if i not in self.ops.added_ids()]
+
+    def run(self, rows=None):
+        n, self.state = ns.sync(self.api, "db", self.rows() if rows is None else rows, "UTC", self.state, self.ops,
+                                save=lambda st: self.saved.append(dict(st)))
         return n
 
 
@@ -141,7 +149,7 @@ class NotionEditTests(unittest.TestCase):
     def test_deferral_that_archives_is_pushed_back_as_archived(self):
         h = Harness(); h.run()
         h.api.edit("a", "parked")
-        h.ops.apply = lambda iid, st: (h.items.__setitem__(iid, "archived"), "archived")[1]  # CLI archives on the 2nd deferral
+        h.ops.apply = lambda iid, st, expect=None: (h.items.__setitem__(iid, "archived"), "archived")[1]  # CLI archives on the 2nd deferral
         h.run()
         self.assertEqual(h.api.by_oid("a")[0]["status"], "archived")
 
@@ -194,6 +202,63 @@ class AdoptTests(unittest.TestCase):
     def test_nameless_cards_are_left_alone(self):
         h = Harness(); h.run(); self.card(h, name="  ")
         self.assertEqual(h.run()["adopted"], 0)
+
+
+class StaleReadTests(unittest.TestCase):
+    def test_item_changed_after_the_sync_read_it_becomes_a_conflict_not_an_overwrite(self):
+        h = Harness(); h.run()
+        h.api.edit("a", "done")                 # you drag to done
+        stale_rows = h.rows()                   # the sync reads OnTrack: upcoming
+        h.items["a"] = "archived"               # then the tick archives it before the sync applies anything
+        n = h.run(rows=stale_rows)
+        self.assertEqual((n["applied"], n["conflicts"]), (0, 1))
+        self.assertEqual(h.items["a"], "conflict")
+        self.assertEqual(h.ops.sides["a"], ("archived", "done"))
+        self.assertNotIn(("set", "a", "done"), h.ops.log)
+
+    def test_unchanged_item_still_applies(self):
+        h = Harness(); h.run()
+        h.api.edit("a", "done")
+        self.assertEqual(h.run()["applied"], 1)
+
+
+class CrashSafetyTests(unittest.TestCase):
+    def test_state_is_saved_after_every_item(self):
+        h = Harness(); h.run()
+        self.assertGreaterEqual(len(h.saved), 1)
+        self.assertIn("a", h.saved[-1])
+
+    def test_crash_after_applying_does_not_apply_the_edit_twice(self):
+        h = Harness(); h.run()
+        h.api.edit("a", "parked")               # first deferral
+        real_call, boom = h.api.call, {"on": True}
+        def flaky(method, path, body=None):
+            if boom["on"] and method == "PATCH" and path.startswith("pages/"):
+                raise RuntimeError("notion down")
+            return real_call(method, path, body)
+        h.api.call = flaky
+        saved = []
+        with self.assertRaises(RuntimeError):
+            ns.sync(h.api, "db", h.rows(), "UTC", h.state, h.ops, save=lambda st: saved.append(dict(st)))
+        self.assertEqual(h.items["a"], "open")  # the CLI applied it
+        h.state = saved[-1]                     # what the crashed run managed to persist
+        boom["on"] = False
+        n = h.run()
+        self.assertEqual((n["applied"], n["conflicts"]), (0, 0))
+        self.assertEqual([e for e in h.ops.log if e[0] == "set"], [("set", "a", "open")])  # applied exactly once
+        self.assertEqual(h.api.by_oid("a")[0]["status"], "parked")
+
+
+class LockTests(unittest.TestCase):
+    def test_second_holder_times_out_while_first_holds_the_lock(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "x.lock")
+        with ns.Lock(path, wait=1):
+            with self.assertRaises(TimeoutError):
+                with ns.Lock(path, wait=0.4):
+                    pass
+        with ns.Lock(path, wait=1):  # free again after release
+            pass
 
 
 class RealCliAdoptTests(unittest.TestCase):
