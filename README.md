@@ -71,4 +71,4 @@ Tests run the real script against a temporary `HERMES_HOME`. They never touch th
 
 ## Git workflow
 
-`master` is the reviewed branch. Work happens on `bmo` and goes to `master` through pull requests. Commit messages carry no attributions. CI runs the tests and a scan for personal data on every push and pull request. No personal data goes into this repo.
+`master` is the reviewed branch. Work happens on `bmo` and goes to `master` through pull requests. Commit messages carry no attributions. CI runs the tests and a scan for personal data on every push to `bmo` and every pull request into `master`. No personal data goes into this repo.

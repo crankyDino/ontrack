@@ -24,6 +24,7 @@ python3 -I src/ontrack.py tick --dry-run     # preview what is due, changes noth
 ## Back up the database
 
 ```bash
+mkdir -p $HERMES_HOME/home/data/old
 python3 -I -c "import sqlite3; s=sqlite3.connect('$HERMES_HOME/home/data/ontrack.db'); s.backup(sqlite3.connect('$HERMES_HOME/home/data/old/ontrack.backup.db'))"
 ```
 
