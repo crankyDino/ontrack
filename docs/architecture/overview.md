@@ -34,7 +34,7 @@ Table `items`, one row per thing:
   - `other`: a list entry (watch list, reading list) with no lifecycle. Never asked, never archived. The user moves it to any status when it matters, by asking or by moving the Notion card.
   - `conflict`: set by the Notion sync when both sides changed the item. The user resolves it.
 
-Table `item_events`, one row per thing that happens to an item: `reminder_sent`, `fired`, `started`, `succeeded`, `failed`, `interrupted`, `retry_scheduled`, `followup_sent`, `asked_user`, `status_set` (with `via notion` when it came from the board), `manual_retry`, `cron_owned`, `archived`, `conflict`, `conflict_resolved`, `notion_edit_ignored`.
+Table `item_events`, one row per thing that happens to an item: `reminder_sent`, `fired`, `started`, `succeeded`, `failed`, `interrupted`, `retry_scheduled`, `followup_sent`, `asked_user`, `status_set` (with `via notion` when it came from the board), `manual_retry`, `cron_owned`, `archived`, `conflict`, `conflict_resolved`, `notion_edit_ignored`, `card_changed` (title and/or detail edited).
 
 Retry counts and last errors come from this log. They are not stored on the item, so they cannot drift.
 

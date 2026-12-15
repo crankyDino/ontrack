@@ -14,7 +14,7 @@ Commands:
   add COLLECTION DATE TITLE [--type reminder|instruction] [--message TEXT] [--detail D]
         [--at HH:MM] [--remind-at "YYYY-MM-DD HH:MM"] [--no-remind]
         [--status other] [--followup] [--ask Q] [--cron JOB_ID] [--retry-delay MIN] [--retry-max N]
-  edit ID [--message T] [--type T] [--remind-at DT] [--cron JOB_ID|none] [--retry-delay MIN] [--retry-max N]
+  edit ID [--title T] [--detail D] [--message T] [--type T] [--remind-at DT] [--cron JOB_ID|none] [--retry-delay MIN] [--retry-max N]
   set ID done|open|upcoming|review|archived|other [--via notion] [--expect STATUS]  (the user's answers; logged as status_set)
   conflict ID OURS THEIRS           freeze an item both sides changed (the Notion sync calls this)
   resolve ID ours|theirs [--via X]  settle a conflict by keeping one side
@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS item_events_item ON item_events(item_id, id);
 CREATE INDEX IF NOT EXISTS items_collection ON items(collection, due_date);
 """
 # events: reminder_sent fired started succeeded failed interrupted retry_scheduled followup_sent asked_user
-#         status_set manual_retry cron_owned archived conflict conflict_resolved notion_edit_ignored
+#         status_set manual_retry cron_owned archived conflict conflict_resolved notion_edit_ignored card_changed
 
 
 def conn():
@@ -202,7 +202,7 @@ def main():
     a.add_argument("--asks", type=int, default=2); a.add_argument("--ask-every", type=int, default=24, help="hours between asks")
     a.add_argument("--cron"); a.add_argument("--retry-delay", type=int, default=0); a.add_argument("--retry-max", type=int, default=2)
     e = sub.add_parser("edit")
-    e.add_argument("id"); e.add_argument("--message"); e.add_argument("--type", choices=["reminder", "instruction"])
+    e.add_argument("id"); e.add_argument("--title"); e.add_argument("--detail"); e.add_argument("--message"); e.add_argument("--type", choices=["reminder", "instruction"])
     e.add_argument("--remind-at"); e.add_argument("--cron")
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
     e.add_argument("--asks", type=int); e.add_argument("--ask-every", type=int)
@@ -251,6 +251,13 @@ def main():
     elif args.cmd == "edit":
         item(args.id)
         sets, par = ["updated=?"], [today]
+        if args.title:
+            cur = item(args.id)
+            dup = db.execute("SELECT 1 FROM items WHERE collection=? AND due_date=? AND title=? AND id!=?",
+                             (cur["collection"], cur["due_date"], args.title, args.id)).fetchone()
+            if dup: sys.exit("an item with this title already exists on this date in this collection")
+            sets.append("title=?"); par.append(args.title)
+        if args.detail is not None: sets.append("detail=?"); par.append(args.detail)
         if args.message is not None: sets.append("message=?"); par.append(args.message)
         if args.type: sets.append("type=?"); par.append(args.type)
         if args.remind_at: sets += ["remind_at=?", "reminded=0"]; par.append(dt(args.remind_at))
@@ -264,7 +271,11 @@ def main():
             if args.ask_every < 1: sys.exit("ask-every must be at least 1 hour")
             sets.append("ask_every_h=?"); par.append(args.ask_every)
         db.execute(f"UPDATE items SET {', '.join(sets)} WHERE id=?", par + [args.id])
-        db.commit(); print(f"edited {args.id}")
+        db.commit()
+        changed = [f for f in ("title", "detail") if getattr(args, f) is not None]
+        if changed:
+            log(db, args.id, "card_changed", ", ".join(changed)); db.commit()
+        print(f"edited {args.id}")
     elif args.cmd == "set":
         cur = item(args.id)
         if args.expect and cur["status"] != args.expect:

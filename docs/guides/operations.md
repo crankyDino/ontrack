@@ -14,6 +14,7 @@ All commands assume `export HERMES_HOME=<your Hermes home>` and `export ONTRACK_
 ```bash
 python3 -I src/ontrack.py list --status upcoming
 python3 -I src/ontrack.py list --collection fights --status open
+python3 -I src/ontrack.py edit ID --title "New title" --detail "co-main added"
 python3 -I src/ontrack.py list --status conflict
 python3 -I src/ontrack.py resolve ID ours      # or theirs
 python3 -I src/ontrack.py done ID "result" --review
