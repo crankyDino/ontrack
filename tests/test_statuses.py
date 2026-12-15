@@ -217,3 +217,32 @@ class OtherStatusTests(OnTrackCase):
         self.run_cli("set", "x", "other")
         self.assertEqual(self.sql("SELECT asks, ask_every_h, retry_max, status FROM items")[0], (3, 12, 5, "other"))
         self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)
+
+
+class EditTitleDetailTests(OnTrackCase):
+    def item(self, title="Old title", **kw):
+        out = self.run_cli("add", "fights", "2999-01-01", title, "--no-remind", **{})
+        return out.split()[1]
+
+    def test_title_and_detail_can_be_changed(self):
+        iid = self.item()
+        self.run_cli("edit", iid, "--title", "New title", "--detail", "co-main added")
+        self.assertEqual(self.sql("SELECT title, detail FROM items")[0], ("New title", "co-main added"))
+        self.assertIn("card_changed", self.run_cli("log", iid))
+
+    def test_empty_detail_clears_it(self):
+        iid = self.item()
+        self.run_cli("edit", iid, "--detail", "x")
+        self.run_cli("edit", iid, "--detail", "")
+        self.assertEqual(self.sql("SELECT detail FROM items")[0][0], "")
+
+    def test_duplicate_title_on_the_same_date_and_collection_is_rejected(self):
+        self.item("Fight A")
+        iid_b = self.item("Fight B")
+        self.run_cli("edit", iid_b, "--title", "Fight A", ok=False)
+        self.assertEqual(self.sql("SELECT title FROM items WHERE id=?", iid_b)[0][0], "Fight B")
+
+    def test_edit_with_no_title_or_detail_does_not_log_card_changed(self):
+        iid = self.item()
+        self.run_cli("edit", iid, "--message", "x")
+        self.assertNotIn("card_changed", self.run_cli("log", iid))
