@@ -15,6 +15,7 @@ All commands assume `export HERMES_HOME=<your Hermes home>` and `export ONTRACK_
 python3 -I src/ontrack.py list --status upcoming
 python3 -I src/ontrack.py list --collection fights --status open
 python3 -I src/ontrack.py edit ID --title "New title" --detail "co-main added"
+python3 -I src/ontrack.py add misc 2027-01-01 "Important thing" --max-deferrals 0   # never auto-archive on deferral
 python3 -I src/ontrack.py list --status conflict
 python3 -I src/ontrack.py resolve ID ours      # or theirs
 python3 -I src/ontrack.py done ID "result" --review

@@ -4,7 +4,7 @@ DB: $HERMES_HOME/home/data/ontrack.db (tables: items, item_events). All times us
 
 Types:   reminder    static text, sent to the user as-is
          instruction static text BMO must read and carry out when it comes due
-Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply after the last ask, or deferred twice)
+Status:  upcoming -> asked (follow-up sent once) -> done | open (parked, not done yet) | archived (no reply after the last ask, or deferred --max-deferrals times, default 2; --max-deferrals 0 disables this for the item)
          review   BMO finished and the user still has to check the result (done ID RESULT --review); `set ID done` approves
          other    a list entry (watch list, reading list) with no lifecycle: never asked, never archived; move it to any status when it matters
          conflict set only by the Notion sync when both sides changed an item; resolved by the user
@@ -49,11 +49,11 @@ nowfull = lambda: (datetime.strptime(os.environ["ONTRACK_NOW"], "%Y-%m-%d %H:%M"
 now = lambda: nowfull().replace(second=0)
 fmt = lambda d: d.strftime("%Y-%m-%d %H:%M")
 WATCHDOG = timedelta(minutes=30)
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MAX_ASKS = 3  # hard cap on asks per item, whatever the item says
 ASK_START, ASK_END = (int(x) for x in os.environ.get("ONTRACK_ASK_HOURS", "8-20").split("-"))  # asks are only sent in this local-hour window
 in_ask_window = lambda d: ASK_START <= d.hour < ASK_END
-MAX_DEFERRALS = 2  # `set ID open` this many times archives the item
+MAX_DEFERRALS = 2  # default: `set ID open` this many times archives the item. Per-item override: items.max_deferrals, 0 = unlimited
 
 ITEMS = """
 CREATE TABLE IF NOT EXISTS {name} (
@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS {name} (
   retry_max INTEGER NOT NULL DEFAULT 2,
   asks INTEGER NOT NULL DEFAULT 2,
   ask_every_h INTEGER NOT NULL DEFAULT 24,
+  max_deferrals INTEGER,
   status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict','other')),
   added TEXT, updated TEXT
 );
@@ -138,6 +139,10 @@ def conn():
         c.executescript("BEGIN;" + ITEMS.format(name="items_new") +
                         f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items;"
                         "DROP TABLE items; ALTER TABLE items_new RENAME TO items; COMMIT;")
+    if has_items and ver < 7:  # v6 -> v7: per-item deferral limit (NULL = use the default)
+        have = {r[1] for r in c.execute("PRAGMA table_info(items)")}
+        if "max_deferrals" not in have:
+            c.execute("ALTER TABLE items ADD COLUMN max_deferrals INTEGER")
     c.executescript(ITEMS.format(name="items") + EVENTS)
     c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return c
@@ -200,12 +205,14 @@ def main():
     a.add_argument("--ask", default="Did you get to it?")
     a.add_argument("--status", default="upcoming", choices=["upcoming", "other"], help="other = a list entry with no lifecycle")
     a.add_argument("--asks", type=int, default=2); a.add_argument("--ask-every", type=int, default=24, help="hours between asks")
+    a.add_argument("--max-deferrals", type=int, help=f"set ID open this many times archives the item (default {MAX_DEFERRALS}; 0 = never)")
     a.add_argument("--cron"); a.add_argument("--retry-delay", type=int, default=0); a.add_argument("--retry-max", type=int, default=2)
     e = sub.add_parser("edit")
     e.add_argument("id"); e.add_argument("--title"); e.add_argument("--detail"); e.add_argument("--message"); e.add_argument("--type", choices=["reminder", "instruction"])
     e.add_argument("--remind-at"); e.add_argument("--cron")
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
     e.add_argument("--asks", type=int); e.add_argument("--ask-every", type=int)
+    e.add_argument("--max-deferrals", type=int, help="0 = never archive on deferral")
     s = sub.add_parser("set")
     s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived", "other"])
     s.add_argument("--via", default=""); s.add_argument("--expect", help="only change the item if its status is still this (exit 3 otherwise)")
@@ -238,13 +245,15 @@ def main():
             sys.exit(f"asks must be 1 to {MAX_ASKS}: at most {MAX_ASKS} asks per item")
         if args.ask_every < 1:
             sys.exit("ask-every must be at least 1 hour")
+        if args.max_deferrals is not None and args.max_deferrals < 0:
+            sys.exit("max-deferrals must be 0 or more")
         followup = (args.type == "reminder") if args.followup is None else args.followup
         msg = args.message or (args.title + (f"\n{args.detail}" if args.detail else ""))
         try:
-            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,status,added) "
-                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,max_deferrals,status,added) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (iid, args.collection, args.title, args.detail, args.type, msg, args.date, remind_at,
-                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, args.status, today))
+                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, args.max_deferrals, args.status, today))
         except sqlite3.IntegrityError:
             sys.exit(f"already exists: {iid}")
         db.commit(); print(f"added {iid}  remind_at={remind_at}  type={args.type}  cron={args.cron}")
@@ -270,6 +279,9 @@ def main():
         if args.ask_every is not None:
             if args.ask_every < 1: sys.exit("ask-every must be at least 1 hour")
             sets.append("ask_every_h=?"); par.append(args.ask_every)
+        if args.max_deferrals is not None:
+            if args.max_deferrals < 0: sys.exit("max-deferrals must be 0 or more")
+            sets.append("max_deferrals=?"); par.append(args.max_deferrals)
         db.execute(f"UPDATE items SET {', '.join(sets)} WHERE id=?", par + [args.id])
         db.commit()
         changed = [f for f in ("title", "detail") if getattr(args, f) is not None]
@@ -282,15 +294,18 @@ def main():
             print(f"{args.id}: status is {cur['status']}, not {args.expect}; left unchanged", file=sys.stderr)
             sys.exit(3)
         status = args.status
-        if status == "open":  # the second deferral archives the item
-            deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail LIKE 'open%'", (args.id,)).fetchone()[0]
-            if deferrals + 1 >= MAX_DEFERRALS:
-                status = "archived"
+        limit = MAX_DEFERRALS
+        if status == "open":  # the second deferral archives the item, unless max_deferrals overrides it (0 = never)
+            limit = MAX_DEFERRALS if cur["max_deferrals"] is None else cur["max_deferrals"]
+            if limit:
+                deferrals = db.execute("SELECT COUNT(*) FROM item_events WHERE item_id=? AND event='status_set' AND detail LIKE 'open%'", (args.id,)).fetchone()[0]
+                if deferrals + 1 >= limit:
+                    status = "archived"
         db.execute("UPDATE items SET status=?, updated=? WHERE id=?", (status, today, args.id))
         log(db, args.id, "status_set", args.status + (f" via {args.via}" if args.via else ""))
         if status != args.status:
-            log(db, args.id, "archived", f"deferred {MAX_DEFERRALS} times")
-        db.commit(); print(f"{args.id} -> {status}" + (f" (archived: deferred {MAX_DEFERRALS} times)" if status != args.status else ""))
+            log(db, args.id, "archived", f"deferred {limit} times")
+        db.commit(); print(f"{args.id} -> {status}" + (f" (archived: deferred {limit} times)" if status != args.status else ""))
     elif args.cmd == "conflict":
         item(args.id)
         db.execute("UPDATE items SET status='conflict', updated=? WHERE id=?", (today, args.id))
