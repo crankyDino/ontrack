@@ -28,7 +28,7 @@ class MigrationV4Tests(OnTrackCase):
     def test_v3_migrates_keeping_rows_events_and_settings(self):
         self.make_v3()
         self.assertIn("Old fight", self.run_cli("list"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 7)
         self.assertEqual(self.sql("SELECT retry_delay_min, retry_max, status FROM items")[0], (15, 4, "open"))
         self.assertEqual(self.sql("SELECT count(*) FROM item_events")[0][0], 1)
 
@@ -216,7 +216,7 @@ class OtherStatusTests(OnTrackCase):
         c.commit(); c.close()
         self.run_cli("set", "x", "other")
         self.assertEqual(self.sql("SELECT asks, ask_every_h, retry_max, status FROM items")[0], (3, 12, 5, "other"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 6)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 7)
 
 
 class EditTitleDetailTests(OnTrackCase):
@@ -246,3 +246,60 @@ class EditTitleDetailTests(OnTrackCase):
         iid = self.item()
         self.run_cli("edit", iid, "--message", "x")
         self.assertNotIn("card_changed", self.run_cli("log", iid))
+
+
+class MaxDeferralsTests(OnTrackCase):
+    def item(self, *extra):
+        out = self.run_cli("add", "misc", "2999-01-01", "X", "--no-remind", *extra)
+        return out.split()[1]
+
+    def status(self):
+        return self.sql("SELECT status FROM items")[0][0]
+
+    def test_default_is_unchanged_two_deferrals_archive(self):
+        iid = self.item()
+        self.run_cli("set", iid, "open"); self.run_cli("set", iid, "upcoming")
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.status(), "archived")
+
+    def test_max_deferrals_zero_never_archives(self):
+        iid = self.item("--max-deferrals", "0")
+        for _ in range(5):
+            self.run_cli("set", iid, "open"); self.run_cli("set", iid, "upcoming")
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.status(), "open")
+
+    def test_max_deferrals_can_be_set_lower(self):
+        iid = self.item("--max-deferrals", "1")
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.status(), "archived")
+
+    def test_edit_changes_max_deferrals(self):
+        iid = self.item()
+        self.run_cli("edit", iid, "--max-deferrals", "0")
+        self.run_cli("set", iid, "open"); self.run_cli("set", iid, "upcoming")
+        self.run_cli("set", iid, "open")
+        self.assertEqual(self.status(), "open")
+
+    def test_negative_max_deferrals_is_rejected(self):
+        self.run_cli("add", "misc", "2999-01-01", "X", "--max-deferrals", "-1", ok=False)
+        self.assertEqual(self.sql("SELECT count(*) FROM items")[0][0], 0)
+
+    def test_v6_database_migrates_and_keeps_the_default_behaviour(self):
+        os.makedirs(os.path.dirname(self.db_path))
+        c = sqlite3.connect(self.db_path)
+        c.executescript("""
+            CREATE TABLE items (id TEXT PRIMARY KEY, collection TEXT NOT NULL, title TEXT NOT NULL,
+              detail TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'reminder', message TEXT NOT NULL DEFAULT '',
+              due_date TEXT NOT NULL, remind_at TEXT, reminded INTEGER NOT NULL DEFAULT 0,
+              followup INTEGER NOT NULL DEFAULT 0, question TEXT NOT NULL DEFAULT 'Did you get to it?', ask_at TEXT, cron_job_id TEXT,
+              retry_delay_min INTEGER NOT NULL DEFAULT 0, retry_max INTEGER NOT NULL DEFAULT 2,
+              asks INTEGER NOT NULL DEFAULT 2, ask_every_h INTEGER NOT NULL DEFAULT 24,
+              status TEXT NOT NULL DEFAULT 'upcoming', added TEXT, updated TEXT);
+            INSERT INTO items (id, collection, title, due_date, status) VALUES ('x', 'misc', 'Old', '2027-01-01', 'upcoming');
+            PRAGMA user_version=6;
+        """)
+        c.commit(); c.close()
+        self.run_cli("set", "x", "open")
+        self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 7)

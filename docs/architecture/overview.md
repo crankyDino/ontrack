@@ -23,6 +23,7 @@ Table `items`, one row per thing:
 - `asks`, `ask_every_h`: how many asks to send (default 2, cap 3) and the hours between them (default 24).
 - `cron_job_id`: set when a precision cron job also covers the item. The tick then skips sending it.
 - `retry_delay_min`, `retry_max`: retry settings for instructions. A delay of 0 means ask the user.
+- `max_deferrals`: overrides the deferral-archive rule for one item. `NULL` uses the default (2). `0` means a deferral (`set ID open`) never archives this item.
 - `status`:
   - `upcoming`: nothing has happened yet.
   - `asked`: the one follow-up was sent and the user has not answered.
