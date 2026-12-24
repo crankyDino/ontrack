@@ -23,12 +23,16 @@ python3 -I src/ontrack.py log --failed
 python3 -I src/ontrack.py tick --dry-run     # preview what is due, changes nothing
 ```
 
-## Back up the database
+## Back up and restore the database
 
 ```bash
-mkdir -p $HERMES_HOME/home/data/old
-python3 -I -c "import sqlite3; s=sqlite3.connect('$HERMES_HOME/home/data/ontrack.db'); s.backup(sqlite3.connect('$HERMES_HOME/home/data/old/ontrack.backup.db'))"
+python3 -I scripts/backup.py                      # backup, verify, prune old ones (keeps 7 by default)
+python3 -I scripts/backup.py --keep 14             # keep more
+python3 -I scripts/backup.py --verify FILE         # check a backup is valid without restoring it
+python3 -I scripts/backup.py --restore FILE        # overwrite the live database (takes a safety copy first)
 ```
+
+Backups land in `$HERMES_HOME/home/data/old/`, are WAL-safe (uses SQLite's own backup API, never `cp`), and are mode 600. A restore refuses a backup that fails verification and leaves the live database untouched.
 
 ## Before changing the code
 
