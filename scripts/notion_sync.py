@@ -102,6 +102,7 @@ def properties(row, tz, status=None, name=None, oid=None):
         "Status": {"status": {"name": status or STATUS[row["status"]]}},
         "Due": {"date": {"start": row["due_date"]}},
         "Summary": {"rich_text": text(row["detail"])},
+        "Tags": {"multi_select": [{"name": t} for t in row["tags"].split(",") if t]},
         "OnTrack ID": {"rich_text": text(oid or row["id"])},
         "Remind at": {"date": None},
     }

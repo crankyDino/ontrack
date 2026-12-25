@@ -85,7 +85,7 @@ class FakeOps:
 
 
 def row(iid="a", status="upcoming", type="reminder"):
-    return dict(id=iid, collection="fights", title="T", detail="", type=type, due_date="2026-12-12", remind_at=None, status=status)
+    return dict(id=iid, collection="fights", title="T", detail="", type=type, due_date="2026-12-12", remind_at=None, status=status, tags="")
 
 
 class Harness:
@@ -111,6 +111,11 @@ class MappingTests(unittest.TestCase):
         r = row(); r["remind_at"] = "2026-12-11 09:00"
         self.assertEqual(ns.properties(r, "Etc/GMT-2")["Remind at"]["date"], {"start": "2026-12-11T09:00", "time_zone": "Etc/GMT-2"})
         self.assertIsNone(ns.properties(row(), "UTC")["Remind at"]["date"])
+
+    def test_tags_become_a_multi_select_list(self):
+        r = row(); r["tags"] = "african,philosophy"
+        self.assertEqual(ns.properties(r, "UTC")["Tags"]["multi_select"], [{"name": "african"}, {"name": "philosophy"}])
+        self.assertEqual(ns.properties(row(), "UTC")["Tags"]["multi_select"], [])
 
 
 class OneWayTests(unittest.TestCase):

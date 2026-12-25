@@ -24,6 +24,7 @@ Table `items`, one row per thing:
 - `cron_job_id`: set when a precision cron job also covers the item. The tick then skips sending it.
 - `retry_delay_min`, `retry_max`: retry settings for instructions. A delay of 0 means ask the user.
 - `max_deferrals`: overrides the deferral-archive rule for one item. `NULL` uses the default (2). `0` means a deferral (`set ID open`) never archives this item.
+- `tags`: free-form, comma-separated, lowercased and de-duped on write (`add/edit --tags "a,b"`). Filter with `list --tag exact-name`. One-way to Notion, as a `Tags` multi_select column; not editable from the board.
 - `status`:
   - `upcoming`: nothing has happened yet.
   - `asked`: the one follow-up was sent and the user has not answered.
