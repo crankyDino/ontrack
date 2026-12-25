@@ -28,7 +28,7 @@ class MigrationV4Tests(OnTrackCase):
     def test_v3_migrates_keeping_rows_events_and_settings(self):
         self.make_v3()
         self.assertIn("Old fight", self.run_cli("list"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 7)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 8)
         self.assertEqual(self.sql("SELECT retry_delay_min, retry_max, status FROM items")[0], (15, 4, "open"))
         self.assertEqual(self.sql("SELECT count(*) FROM item_events")[0][0], 1)
 
@@ -216,7 +216,7 @@ class OtherStatusTests(OnTrackCase):
         c.commit(); c.close()
         self.run_cli("set", "x", "other")
         self.assertEqual(self.sql("SELECT asks, ask_every_h, retry_max, status FROM items")[0], (3, 12, 5, "other"))
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 7)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 8)
 
 
 class EditTitleDetailTests(OnTrackCase):
@@ -302,4 +302,40 @@ class MaxDeferralsTests(OnTrackCase):
         c.commit(); c.close()
         self.run_cli("set", "x", "open")
         self.assertEqual(self.sql("SELECT status FROM items")[0][0], "open")
-        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 7)
+        self.assertEqual(self.sql("PRAGMA user_version")[0][0], 8)
+
+
+class TagTests(OnTrackCase):
+    def tags(self):
+        return self.sql("SELECT tags FROM items")[0][0]
+
+    def test_tags_are_normalized_on_add(self):
+        self.run_cli("add", "authors", "2026-12-24", "X", "--no-remind", "--tags", "Philosophy, African, philosophy")
+        self.assertEqual(self.tags(), "african,philosophy")
+
+    def test_no_tags_means_empty_string(self):
+        self.run_cli("add", "misc", "2999-01-01", "X", "--no-remind")
+        self.assertEqual(self.tags(), "")
+
+    def test_edit_replaces_tags(self):
+        out = self.run_cli("add", "misc", "2999-01-01", "X", "--no-remind")
+        iid = out.split()[1]
+        self.run_cli("edit", iid, "--tags", "a,b")
+        self.assertEqual(self.tags(), "a,b")
+        self.run_cli("edit", iid, "--tags", "")
+        self.assertEqual(self.tags(), "")
+
+    def test_list_filters_by_exact_tag_not_a_substring(self):
+        self.run_cli("add", "authors", "2026-12-24", "A", "--no-remind", "--tags", "african")
+        self.run_cli("add", "authors", "2026-12-24", "B", "--no-remind", "--tags", "african,philosophy")
+        self.run_cli("add", "authors", "2026-12-24", "C", "--no-remind", "--tags", "north-african")
+        out = self.run_cli("list", "--tag", "african")
+        self.assertIn("A", out); self.assertIn("B", out)
+        self.assertNotIn("C ", out)
+        self.assertNotIn("north-african", out)
+
+    def test_list_tag_combines_with_collection(self):
+        self.run_cli("add", "authors", "2026-12-24", "A", "--no-remind", "--tags", "philosophy")
+        self.run_cli("add", "misc", "2999-01-01", "B", "--no-remind", "--tags", "philosophy")
+        out = self.run_cli("list", "--collection", "authors", "--tag", "philosophy")
+        self.assertIn("A", out); self.assertNotIn("B", out)

@@ -19,7 +19,8 @@ Commands:
   conflict ID OURS THEIRS           freeze an item both sides changed (the Notion sync calls this)
   resolve ID ours|theirs [--via X]  settle a conflict by keeping one side
   ask-at ID "YYYY-MM-DD[ HH:MM]"    ask about it once more at that time
-  list [--collection C] [--status S]
+  list [--collection C] [--status S] [--tag T]
+  tags: add/edit --tags "a,b,c" (free-form, lowercased, de-duped); list --tag exact-match
   tick [--dry-run]                  run every 15 min by cron; prints what is due, marks it sent
   -- instruction lifecycle (BMO calls these around doing the work) --
   start ID                          log that BMO began the instruction
@@ -49,7 +50,7 @@ nowfull = lambda: (datetime.strptime(os.environ["ONTRACK_NOW"], "%Y-%m-%d %H:%M"
 now = lambda: nowfull().replace(second=0)
 fmt = lambda d: d.strftime("%Y-%m-%d %H:%M")
 WATCHDOG = timedelta(minutes=30)
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MAX_ASKS = 3  # hard cap on asks per item, whatever the item says
 ASK_START, ASK_END = (int(x) for x in os.environ.get("ONTRACK_ASK_HOURS", "8-20").split("-"))  # asks are only sent in this local-hour window
 in_ask_window = lambda d: ASK_START <= d.hour < ASK_END
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS {name} (
   asks INTEGER NOT NULL DEFAULT 2,
   ask_every_h INTEGER NOT NULL DEFAULT 24,
   max_deferrals INTEGER,
+  tags TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming','asked','done','open','failed','review','archived','conflict','other')),
   added TEXT, updated TEXT
 );
@@ -143,9 +145,18 @@ def conn():
         have = {r[1] for r in c.execute("PRAGMA table_info(items)")}
         if "max_deferrals" not in have:
             c.execute("ALTER TABLE items ADD COLUMN max_deferrals INTEGER")
+    if has_items and ver < 8:  # v7 -> v8: free-form tags, comma-separated
+        have = {r[1] for r in c.execute("PRAGMA table_info(items)")}
+        if "tags" not in have:
+            c.execute("ALTER TABLE items ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
     c.executescript(ITEMS.format(name="items") + EVENTS)
     c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return c
+
+
+def norm_tags(raw):
+    """"a, B,,a" -> "a,b" : lowercase, de-duped, sorted, comma-joined, no spaces."""
+    return ",".join(sorted({t.strip().lower() for t in (raw or "").split(",") if t.strip()}))
 
 
 def dt(s, default_time="09:00"):
@@ -206,6 +217,7 @@ def main():
     a.add_argument("--status", default="upcoming", choices=["upcoming", "other"], help="other = a list entry with no lifecycle")
     a.add_argument("--asks", type=int, default=2); a.add_argument("--ask-every", type=int, default=24, help="hours between asks")
     a.add_argument("--max-deferrals", type=int, help=f"set ID open this many times archives the item (default {MAX_DEFERRALS}; 0 = never)")
+    a.add_argument("--tags", default="", help="comma-separated, e.g. philosophy,african")
     a.add_argument("--cron"); a.add_argument("--retry-delay", type=int, default=0); a.add_argument("--retry-max", type=int, default=2)
     e = sub.add_parser("edit")
     e.add_argument("id"); e.add_argument("--title"); e.add_argument("--detail"); e.add_argument("--message"); e.add_argument("--type", choices=["reminder", "instruction"])
@@ -213,6 +225,7 @@ def main():
     e.add_argument("--retry-delay", type=int); e.add_argument("--retry-max", type=int)
     e.add_argument("--asks", type=int); e.add_argument("--ask-every", type=int)
     e.add_argument("--max-deferrals", type=int, help="0 = never archive on deferral")
+    e.add_argument("--tags", help="comma-separated; replaces the item's tags")
     s = sub.add_parser("set")
     s.add_argument("id"); s.add_argument("status", choices=["done", "open", "upcoming", "review", "archived", "other"])
     s.add_argument("--via", default=""); s.add_argument("--expect", help="only change the item if its status is still this (exit 3 otherwise)")
@@ -222,7 +235,7 @@ def main():
     k = sub.add_parser("ask-at")
     k.add_argument("id"); k.add_argument("when")
     l = sub.add_parser("list")
-    l.add_argument("--collection"); l.add_argument("--status")
+    l.add_argument("--collection"); l.add_argument("--status"); l.add_argument("--tag", help="exact tag, matched against the comma-separated list")
     for name in ("start", "retry"):
         sub.add_parser(name).add_argument("id")
     d_ = sub.add_parser("done"); d_.add_argument("id"); d_.add_argument("result", nargs="?", default=""); d_.add_argument("--review", action="store_true")
@@ -250,10 +263,10 @@ def main():
         followup = (args.type == "reminder") if args.followup is None else args.followup
         msg = args.message or (args.title + (f"\n{args.detail}" if args.detail else ""))
         try:
-            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,max_deferrals,status,added) "
-                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO items (id,collection,title,detail,type,message,due_date,remind_at,followup,question,cron_job_id,retry_delay_min,retry_max,asks,ask_every_h,max_deferrals,tags,status,added) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (iid, args.collection, args.title, args.detail, args.type, msg, args.date, remind_at,
-                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, args.max_deferrals, args.status, today))
+                        int(followup), args.ask, args.cron, args.retry_delay, args.retry_max, args.asks, args.ask_every, args.max_deferrals, norm_tags(args.tags), args.status, today))
         except sqlite3.IntegrityError:
             sys.exit(f"already exists: {iid}")
         db.commit(); print(f"added {iid}  remind_at={remind_at}  type={args.type}  cron={args.cron}")
@@ -282,6 +295,8 @@ def main():
         if args.max_deferrals is not None:
             if args.max_deferrals < 0: sys.exit("max-deferrals must be 0 or more")
             sets.append("max_deferrals=?"); par.append(args.max_deferrals)
+        if args.tags is not None:
+            sets.append("tags=?"); par.append(norm_tags(args.tags))
         db.execute(f"UPDATE items SET {', '.join(sets)} WHERE id=?", par + [args.id])
         db.commit()
         changed = [f for f in ("title", "detail") if getattr(args, f) is not None]
@@ -356,13 +371,16 @@ def main():
         for col, val in (("collection", args.collection), ("status", args.status)):
             if val:
                 q += f" AND {col}=?"; par.append(val)
+        if args.tag:
+            q += " AND (',' || tags || ',') LIKE ?"; par.append(f"%,{args.tag.strip().lower()},%")
         for r in db.execute(q + " ORDER BY due_date", par):
             fails = count_events(db, r["id"], ["failed", "interrupted"]) if r["type"] == "instruction" else 0
             bits = [f"remind {r['remind_at']}" if r["remind_at"] and not r["reminded"] else "",
                     r["type"] if r["type"] != "reminder" else "",
                     f"retry {r['retry_delay_min']}m x{r['retry_max']}, failures {fails}" if r["type"] == "instruction" else "",
                     f"cron:{r['cron_job_id']}" if r["cron_job_id"] else "",
-                    f"ask-at {r['ask_at']}" if r["ask_at"] else ""]
+                    f"ask-at {r['ask_at']}" if r["ask_at"] else "",
+                    f"tags:{r['tags']}" if r["tags"] else ""]
             extra = "  [" + ", ".join(b for b in bits if b) + "]" if any(bits) else ""
             print(f"{r['due_date']}  {r['collection']:8} {r['status']:8} {r['id']}  {r['title']}{extra}")
     elif args.cmd == "tick":
